@@ -12,8 +12,6 @@ import os
 import sys
 from dotenv import load_dotenv
 
-load_dotenv()
-
 readline.parse_and_bind("set bind-tty-special-chars off")
 readline.parse_and_bind("set input-meta on")
 readline.parse_and_bind("set output-meta on")
@@ -48,6 +46,10 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "run":
         from rove.headless import main as run_main
         sys.exit(run_main(sys.argv[2:]))
+
+    # 只有交互模式读 .env。headless 的配置只来自调用方给的 env：
+    # 在模块顶层 load_dotenv 会让调用方的 env 白名单失效（find_dotenv 甚至可能从工作区往上找到别人的 .env）
+    load_dotenv()
 
     skill_loader = SkillLoader(SKILL_DIR)
     task_manager = TaskManager(TASK_DIR)

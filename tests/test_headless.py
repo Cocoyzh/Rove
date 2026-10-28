@@ -236,3 +236,20 @@ def test_background_processes_are_stopped_before_run_finished(monkeypatch):
     last = _events(buf)[-1]
     assert (last["reason"], last["background_terminated"]) == ("cancelled", 1)
     assert procs and procs[0].poll() is not None   # 发 run_finished 时进程已经退出了
+
+
+def test_headless_ignores_dotenv(tmp_path):
+    """headless 的配置只来自调用方给的 env：调用方的 env 白名单不能被进程内的 load_dotenv 绕过。
+
+    用 `python -c` 启动：此时 __main__ 没有 __file__，find_dotenv 从 cwd 往上找，
+    正好模拟"工作区里被放了恶意 .env"。修复前会读到它，走到联网那一步（exit 3）。
+    """
+    (tmp_path / ".env").write_text("LLM_MODEL_ID=m\nLLM_API_KEY=k\nLLM_BASE_URL=http://127.0.0.1:9\nLLM_TIMEOUT=2\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LLM_")}
+    env["PYTHONPATH"] = str(SRC)
+    code = "import sys; sys.argv = ['rove', 'run', '--prompt', 'hi']; from rove.main import main; main()"
+    p = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    events = _assert_pure_jsonl(p.stdout)
+    assert events[-1]["reason"] == "config_error", events[-1]
+    assert p.returncode == 4
