@@ -1,7 +1,7 @@
 import json
 import time
 from dataclasses import dataclass
-from typing import List, Literal
+from typing import Callable, List, Literal, Optional
 from rich.console import Console
 from rove.tool_registry import ToolRegistry
 from rove.prompt.system_prompt import SYSTEM_PROMPT, TEAM_PROMPT
@@ -12,6 +12,7 @@ from rove.tools.background import bg_manager
 from rove.llm import LLMResponse, LLMRequest
 from rove.llm_adapters import BaseLLMAdapter
 from rove.messages import Message
+from rove.checkpoint import ResumeState, repair_pending_tool_calls, resume_notice
 from rove.observers import RunObserver, RichObserver
 
 console = Console()
@@ -55,8 +56,11 @@ def _build_system_prompt(query: str, team: bool = False) -> str:
 
 class LeadAgent:
     def __init__(self, llm: BaseLLMAdapter, registry: ToolRegistry, max_steps: int = 50,
-                 observer: RunObserver | None = None):
+                 observer: RunObserver | None = None,
+                 checkpoint: Optional[Callable[[int, List[Message]], None]] = None):
         self.llm = llm
+        # 每个工具结果写进历史后调用一次 checkpoint(step, messages)；headless 用它存检查点
+        self.checkpoint = checkpoint
         self.observer = observer or RichObserver(console)
         self.registry = registry
         self.max_steps = max_steps
@@ -89,7 +93,19 @@ class LeadAgent:
 
     def run(self, query: str) -> RunResult:
         self.messages.append(Message(role="user", content=query))
+        return self._loop(query, start_step=0)
 
+    def resume(self, state: ResumeState) -> RunResult:
+        """从检查点接着跑：补齐中断的工具结果，提醒模型检查工作区，步数接着算。"""
+        self.messages = list(state.messages)
+        repaired = repair_pending_tool_calls(self.messages)
+        if repaired:
+            err_console.print(f"[yellow]⚠ 恢复：{len(repaired)} 个工具调用没有结果，已补合成结果 {repaired}[/yellow]")
+        self.messages.append(resume_notice(state.workspace_reset))
+        # query 只在 step 0 用于检索记忆；恢复时 start_step > 0，用不到原始 query
+        return self._loop("", start_step=state.step + 1)
+
+    def _loop(self, query: str, start_step: int) -> RunResult:
         rounds_since_todo = 0   # 记录多少轮没使用Todo Manager
         reminder_cooldown = 0   # 提醒退避冷却计数
         reactive_retries = 0    # 应急压缩重试计数
@@ -97,7 +113,8 @@ class LeadAgent:
         total_output_tokens = 0
 
         try:
-            for step in range(self.max_steps):
+            # 恢复时从 start_step 开始：max_steps 是整个任务的预算，跨 attempt 累计
+            for step in range(start_step, self.max_steps):
                 inbox = BUS.read_inbox('lead')
                 if inbox:
                     self.messages.append(Message(role="user",
@@ -153,6 +170,8 @@ class LeadAgent:
                     self.messages.append(Message(role="tool",
                                                  tool_call_id=tool.tool_id,
                                                  content=outcome.content))
+                    if self.checkpoint is not None:
+                        self.checkpoint(step, self.messages)
 
                     if tool.tool_name == "todo":
                         used_todo = True

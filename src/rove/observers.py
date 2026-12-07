@@ -48,6 +48,12 @@ class RunObserver:
     def on_usage(self, input_tokens: int, output_tokens: int) -> None:
         """本次 run 的 token 用量汇总。"""
 
+    def on_checkpoint(self, **info: Any) -> None:
+        """写好了一份检查点文件（seq / step / file / sha256 / bytes）。"""
+
+    def on_resumed(self, **info: Any) -> None:
+        """从检查点恢复（seq / step / 消息条数 / 工作区是否重置）。"""
+
 
 class RichObserver(RunObserver):
     def __init__(self, console: Console | None = None):
@@ -121,6 +127,12 @@ class JsonlObserver(RunObserver):
 
     def on_usage(self, input_tokens: int, output_tokens: int) -> None:
         self.emit("usage", input_tokens=input_tokens, output_tokens=output_tokens)
+
+    def on_checkpoint(self, **info: Any) -> None:
+        self.emit("checkpoint", **info)
+
+    def on_resumed(self, **info: Any) -> None:
+        self.emit("resumed", **info)
 
     def on_run_started(self, **info: Any) -> None:
         self.emit("run_started", **info)

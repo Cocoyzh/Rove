@@ -47,7 +47,7 @@ def _events(buf: io.StringIO) -> list[dict]:
 
 
 def _agent_factory(tmp_path, responses, observer):
-    def build():
+    def build(state=None):
         registry = ToolRegistry(PermissionPolicy(tmp_path), deny_approval)
         registry.register(Tool("bash", "run shell", {"type": "object", "properties": {}},
                                handler=lambda **kw: "SHOULD NOT RUN"))
@@ -81,7 +81,7 @@ def test_execute_still_emits_run_finished_when_run_raises(exc, reason):
     buf = io.StringIO()
     obs = JsonlObserver(buf)
 
-    def build():
+    def build(state=None):
         raise exc
     assert execute(build, "go", obs) == EXIT_CODES[reason]
     last = _events(buf)[-1]
@@ -209,7 +209,7 @@ def test_headless_refuses_teammates(monkeypatch):
     buf = io.StringIO()
     obs = JsonlObserver(buf)
     args = argparse.Namespace(approval_mode="strict", max_steps=5)
-    assert execute(lambda: _build_agent(args, obs), "go", obs) == EXIT_CODES["config_error"]
+    assert execute(lambda state: _build_agent(args, obs), "go", obs) == EXIT_CODES["config_error"]
     assert "ROVE_TEAMMATES" in _events(buf)[-1]["detail"]
 
 
@@ -223,7 +223,7 @@ def test_background_processes_are_stopped_before_run_finished(monkeypatch):
     obs = JsonlObserver(buf)
     procs = []
 
-    def build():
+    def build(state=None):
         bg.run("exec sleep 30")
         for _ in range(50):                       # 等后台线程把进程登记上
             if bg._procs:
