@@ -1,10 +1,10 @@
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock
-from rove.messages import Message, ToolCall
-from rove.llm import LLMResponse, LLMRequest
-from rove.llm_adapters import AnthropicLLMAdapter, BaseLLMAdapter, THINKING_FALLBACK_MARKER
-from rove.compaction.compaction_layers import (
+from rove.agent.messages import Message, ToolCall
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.llm.adapters import AnthropicLLMAdapter, BaseLLMAdapter, THINKING_FALLBACK_MARKER
+from rove.context.compaction import (
     estimate_messages_tokens,
     tool_result_budget,
     micro_compact,
@@ -71,7 +71,7 @@ def test_delta_calibrated_tokens():
 
 def test_online_self_calibration():
     """测试多模型分词自适应校准：DeepSeek/中文高压缩率场景自动平滑学习"""
-    from rove.llm import Usage
+    from rove.llm.types import Usage
     dummy_llm = DummyLLM()
     assert dummy_llm.cjk_token_ratio == 1.3
 
@@ -97,7 +97,7 @@ def test_online_self_calibration():
 def test_calibration_ignores_tool_call_responses():
     """带 tool_use 的响应其 output_tokens 包含 JSON 结构开销，
     不能参与 cjk_token_ratio 在线校准，否则比例被系统性抬高。"""
-    from rove.llm import Usage
+    from rove.llm.types import Usage
     dummy_llm = DummyLLM()
     assert dummy_llm.cjk_token_ratio == 1.3
 
@@ -488,7 +488,7 @@ def test_run_pipeline_ordering(tmp_path):
 # ---------------- 边界补充测试 ----------------
 def test_snip_boundary_exact_threshold():
     """L1 门槛边界：恰好 60 条不剪，61 条才剪"""
-    from rove.compaction.compaction_layers import MAX_MESSAGES
+    from rove.context.compaction import MAX_MESSAGES
 
     def build(n):
         msgs = [Message(role="user", content="开始")]
@@ -533,7 +533,7 @@ def test_micro_compact_threshold_boundary(tmp_path):
 
 def test_build_summary_input_single_huge_message_fallback():
     """单条消息即超预算的退化场景：硬截断兜底，输出非空且不超预算"""
-    from rove.compaction.compaction_layers import _build_summary_input, SUMMARY_CHAR_BUDGET
+    from rove.context.compaction import _build_summary_input, SUMMARY_CHAR_BUDGET
 
     huge = Message(role="assistant", content="Z" * (SUMMARY_CHAR_BUDGET * 3))
     out = _build_summary_input([huge])
@@ -579,7 +579,7 @@ def test_reactive_compact_pair_integrity():
         ))
         messages.append(Message(role="tool", tool_call_id=f"tc_{i}", content=f"out {i}"))
 
-    from rove.compaction.compaction_layers import reactive_compact
+    from rove.context.compaction import reactive_compact
     compacted = reactive_compact(DummyLLM(), messages)
     assert "[应急压缩]" in (compacted[0].content or "")
 

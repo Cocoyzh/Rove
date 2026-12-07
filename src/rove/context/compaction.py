@@ -8,9 +8,9 @@ import json
 import time
 from pathlib import Path
 from rich.console import Console
-from rove.llm_adapters import BaseLLMAdapter, THINKING_FALLBACK_MARKER
-from rove.llm import LLMResponse, LLMRequest
-from rove.messages import Message
+from rove.llm.adapters import BaseLLMAdapter, THINKING_FALLBACK_MARKER
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.agent.messages import Message
 from rove.paths import TOOL_RESULTS_DIR, TRANSCRIPT_DIR
 
 console = Console()

@@ -1,7 +1,7 @@
 import subprocess
 import tempfile
 from pathlib import Path
-from ..tool_registry import Tool, ToolOutcome
+from rove.tools.registry import Tool, ToolOutcome
 from rove.paths import WORKSPACE_ROOT
 
 

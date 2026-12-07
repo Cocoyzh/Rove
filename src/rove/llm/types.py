@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from typing import List, Optional
-from rove.messages import Message, ToolCall
+from rove.agent.messages import Message, ToolCall
 
 @dataclass(frozen=True)
 class Usage:

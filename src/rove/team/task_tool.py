@@ -1,7 +1,7 @@
 import json
 
-from ..task_manager import TaskManager
-from ..tool_registry import Tool
+from rove.team.task_board import TaskManager
+from rove.tools.registry import Tool
 
 def build_create_task_tool(task_manager: TaskManager) -> Tool:
     return Tool(

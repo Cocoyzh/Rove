@@ -15,15 +15,15 @@ from rove.benchmarks.subagent_eval import (
     run_single,
 )
 from rove.tools.background import BackGroundManager
-from rove.tools.message_bus import MessageBus
+from rove.team.message_bus import MessageBus
 from test_subagent import FakeLLM, final_response
 
 
 @pytest.fixture(autouse=True)
 def isolate_lead_globals(tmp_path, monkeypatch):
     """run_single 驱动真实 LeadAgent，会读全局 BUS/bg_manager——替换为隔离实例。"""
-    monkeypatch.setattr("rove.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
-    monkeypatch.setattr("rove.lead_agent.bg_manager", BackGroundManager())
+    monkeypatch.setattr("rove.agent.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
+    monkeypatch.setattr("rove.agent.lead_agent.bg_manager", BackGroundManager())
 
 
 def final_llm():

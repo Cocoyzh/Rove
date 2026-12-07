@@ -3,17 +3,17 @@ import time
 from dataclasses import dataclass
 from typing import Callable, List, Literal, Optional
 from rich.console import Console
-from rove.tool_registry import ToolRegistry
-from rove.prompt.system_prompt import SYSTEM_PROMPT, TEAM_PROMPT
-from rove.compaction.compaction_layers import run_pipeline, reactive_compact, MAX_REACTIVE_RETRIES, compact_history
-from rove.memory import MEMORY
-from rove.tools.message_bus import BUS
+from rove.tools.registry import ToolRegistry
+from rove.context.system_prompt import SYSTEM_PROMPT, TEAM_PROMPT
+from rove.context.compaction import run_pipeline, reactive_compact, MAX_REACTIVE_RETRIES, compact_history
+from rove.context.memory import MEMORY
+from rove.team.message_bus import BUS
 from rove.tools.background import bg_manager
-from rove.llm import LLMResponse, LLMRequest
-from rove.llm_adapters import BaseLLMAdapter
-from rove.messages import Message
-from rove.checkpoint import ResumeState, repair_pending_tool_calls, resume_notice
-from rove.observers import RunObserver, RichObserver
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.llm.adapters import BaseLLMAdapter
+from rove.agent.messages import Message
+from rove.agent.checkpoint import ResumeState, repair_pending_tool_calls, resume_notice
+from rove.agent.observers import RunObserver, RichObserver
 
 console = Console()
 err_console = Console(stderr=True)

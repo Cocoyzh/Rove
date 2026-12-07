@@ -3,8 +3,8 @@ from typing import List, Optional, Callable
 import os
 import threading
 import time
-from rove.llm import LLMResponse, LLMRequest, Usage
-from rove.messages import Message, ToolCall
+from rove.llm.types import LLMResponse, LLMRequest, Usage
+from rove.agent.messages import Message, ToolCall
 
 CONTEXT_WINDOWS = {
     "claude-opus-5": 1_000_000,

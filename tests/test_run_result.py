@@ -1,20 +1,20 @@
 import pytest
 
-from rove.lead_agent import LeadAgent
-from rove.llm import LLMResponse
-from rove.messages import ToolCall
-from rove.observers import RunObserver
-from rove.permissions import PermissionPolicy
-from rove.tool_registry import Tool, ToolRegistry
+from rove.agent.lead_agent import LeadAgent
+from rove.llm.types import LLMResponse
+from rove.agent.messages import ToolCall
+from rove.agent.observers import RunObserver
+from rove.security.permissions import PermissionPolicy
+from rove.tools.registry import Tool, ToolRegistry
 from test_observers import ScriptedLLM
 
 
 @pytest.fixture
 def make_agent(tmp_path, monkeypatch):
     from rove.tools.background import BackGroundManager
-    from rove.tools.message_bus import MessageBus
-    monkeypatch.setattr("rove.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
-    monkeypatch.setattr("rove.lead_agent.bg_manager", BackGroundManager())
+    from rove.team.message_bus import MessageBus
+    monkeypatch.setattr("rove.agent.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
+    monkeypatch.setattr("rove.agent.lead_agent.bg_manager", BackGroundManager())
 
     def _make(responses, max_steps=5):
         registry = ToolRegistry(PermissionPolicy(tmp_path), lambda *a, **k: True)

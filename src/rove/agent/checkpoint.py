@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List
 
 from rich.console import Console
 
-from rove.messages import Message, ToolCall
+from rove.agent.messages import Message, ToolCall
 
 FORMAT = 1
 KEEP_ON_DISK = 3   # 磁盘上只留最近几份；正式存档在平台的数据库里

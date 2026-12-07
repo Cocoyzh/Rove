@@ -5,7 +5,7 @@
 - 其余一切输出（rich 打印、警告、工具子进程）都去 stderr
 - 绝不读 stdin 做交互：需要审批的操作直接拒绝
 - 退出码见 EXIT_CODES；没有 run_finished 的退出（SIGKILL、参数错误）由调用方兜底
-- 每个工具结果之后写检查点并发 checkpoint 事件；`--resume <file>` 从检查点接着跑（见 rove.checkpoint）
+- 每个工具结果之后写检查点并发 checkpoint 事件；`--resume <file>` 从检查点接着跑（见 rove.agent.checkpoint）
 """
 import argparse
 import os
@@ -18,17 +18,17 @@ from typing import Any, Dict, Optional, TextIO
 import anthropic
 from rich.console import Console
 
-from rove.checkpoint import CheckpointWriter, ResumeError, ResumeState, load_resume
-from rove.lead_agent import LeadAgent, RunResult
-from rove.llm_adapters import AnthropicLLMAdapter
-from rove.observers import JsonlObserver
+from rove.agent.checkpoint import CheckpointWriter, ResumeError, ResumeState, load_resume
+from rove.agent.lead_agent import LeadAgent, RunResult
+from rove.llm.adapters import AnthropicLLMAdapter
+from rove.agent.observers import JsonlObserver
 from rove.paths import CHECKPOINT_DIR, SKILL_DIR, TASK_DIR, TEAM_DIR, WORKSPACE_ROOT
-from rove.permissions import VALID_APPROVAL_MODES
-from rove.skill_loader import SkillLoader
-from rove.task_manager import TaskManager
+from rove.security.permissions import VALID_APPROVAL_MODES
+from rove.tools.skills import SkillLoader
+from rove.team.task_board import TaskManager
 from rove.tools import background
-from rove.tools.agent_teams import TeammateManager
-from rove.tools.tools_setup import build_default_registry
+from rove.team.teammates import TeammateManager
+from rove.tools.defaults import build_default_registry
 
 err_console = Console(stderr=True)
 

@@ -1,12 +1,12 @@
-from rove.lead_agent import LeadAgent
-from rove.tools.tools_setup import build_default_registry
-from rove.skill_loader import SkillLoader
-from rove.task_manager import TaskManager
+from rove.agent.lead_agent import LeadAgent
+from rove.tools.defaults import build_default_registry
+from rove.tools.skills import SkillLoader
+from rove.team.task_board import TaskManager
 from rove.paths import SKILL_DIR, TASK_DIR, TEAM_DIR
-from rove.permissions import APPROVAL_MANAGER, VALID_APPROVAL_MODES
-from rove.tools.agent_teams import TeammateManager
+from rove.security.permissions import APPROVAL_MANAGER, VALID_APPROVAL_MODES
+from rove.team.teammates import TeammateManager
 from rich.console import Console
-from rove.llm_adapters import AnthropicLLMAdapter, BaseLLMAdapter
+from rove.llm.adapters import AnthropicLLMAdapter, BaseLLMAdapter
 import readline
 import os
 import sys
@@ -44,7 +44,7 @@ def show_status(lead: LeadAgent, llm: BaseLLMAdapter) -> None:
 
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "run":
-        from rove.headless import main as run_main
+        from rove.cli.headless import main as run_main
         sys.exit(run_main(sys.argv[2:]))
 
     # 只有交互模式读 .env。headless 的配置只来自调用方给的 env：

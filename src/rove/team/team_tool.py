@@ -1,11 +1,11 @@
 """
 Lead Agent
 """
-from ..tools.agent_teams import TeammateManager
-from ..tool_registry import Tool
+from rove.team.teammates import TeammateManager
+from rove.tools.registry import Tool
 import json
-from ..tools.protocol import build_protocol_tools
-from ..tools.message_bus import BUS
+from rove.team.protocol import build_protocol_tools
+from rove.team.message_bus import BUS
 
 VALID_MSG_TYPES = {
     "message",

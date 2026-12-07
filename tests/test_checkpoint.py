@@ -6,15 +6,15 @@ import socket
 
 import pytest
 
-from rove.checkpoint import (INTERRUPTED_RESULT, NOT_EXECUTED_RESULT, RESUME_NOTICE, RESUME_NOTICE_RESET,
+from rove.agent.checkpoint import (INTERRUPTED_RESULT, NOT_EXECUTED_RESULT, RESUME_NOTICE, RESUME_NOTICE_RESET,
                              CheckpointWriter, ResumeError, load_resume, repair_pending_tool_calls)
-from rove.headless import EXIT_CODES, execute
-from rove.lead_agent import LeadAgent
-from rove.llm import LLMResponse
-from rove.messages import Message, ToolCall
-from rove.observers import JsonlObserver
-from rove.permissions import PermissionPolicy
-from rove.tool_registry import Tool, ToolRegistry
+from rove.cli.headless import EXIT_CODES, execute
+from rove.agent.lead_agent import LeadAgent
+from rove.llm.types import LLMResponse
+from rove.agent.messages import Message, ToolCall
+from rove.agent.observers import JsonlObserver
+from rove.security.permissions import PermissionPolicy
+from rove.tools.registry import Tool, ToolRegistry
 from test_headless import _assert_pure_jsonl, _events, _rove_run, isolated_bus  # noqa: F401
 from test_observers import ScriptedLLM
 

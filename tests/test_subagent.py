@@ -3,13 +3,13 @@
 import threading
 from pathlib import Path
 
-from rove.llm import LLMResponse, Usage
-from rove.llm_adapters import BaseLLMAdapter
-from rove.messages import ToolCall
-from rove.permissions import PermissionDecision, PermissionPolicy
-from rove.skill_loader import SkillLoader
-from rove.task_manager import TaskManager
-from rove.tools.agent_teams import TeammateManager
+from rove.llm.types import LLMResponse, Usage
+from rove.llm.adapters import BaseLLMAdapter
+from rove.agent.messages import ToolCall
+from rove.security.permissions import PermissionDecision, PermissionPolicy
+from rove.tools.skills import SkillLoader
+from rove.team.task_board import TaskManager
+from rove.team.teammates import TeammateManager
 from rove.tools.subagent import (
     MAX_CONCURRENT_SUBAGENTS,
     MAX_INLINE_CHARS,
@@ -110,7 +110,7 @@ def test_dispatch_subagent_defaults_to_ask():
 
 
 def test_default_registry_contains_subagent_tool(tmp_path):
-    from rove.tools.tools_setup import build_default_registry
+    from rove.tools.defaults import build_default_registry
 
     registry = build_default_registry(
         skill_loader=SkillLoader(tmp_path / "skills"),
@@ -123,7 +123,7 @@ def test_default_registry_contains_subagent_tool(tmp_path):
 
 
 def test_teammate_tools_opt_in(tmp_path, monkeypatch):
-    from rove.tools.tools_setup import build_default_registry
+    from rove.tools.defaults import build_default_registry
 
     monkeypatch.setenv("ROVE_TEAMMATES", "1")
     registry = build_default_registry(
@@ -136,7 +136,7 @@ def test_teammate_tools_opt_in(tmp_path, monkeypatch):
 
 
 def test_team_prompt_follows_team_tools():
-    from rove.lead_agent import _build_system_prompt
+    from rove.agent.lead_agent import _build_system_prompt
 
     assert "spawn_teammate" not in _build_system_prompt("")
     assert "spawn_teammate" in _build_system_prompt("", team=True)
@@ -272,7 +272,7 @@ def test_concurrency_limit_blocks_second_dispatch(tmp_path):
 def make_p1_manager(llm, tmp_path):
     """bg/记录均指向测试实例，不污染全局 bg_manager 与真实收件箱。"""
     from rove.tools.background import BackGroundManager
-    from rove.tools.message_bus import MessageBus
+    from rove.team.message_bus import MessageBus
 
     return SubagentManager(
         llm,
@@ -372,7 +372,7 @@ def test_subagent_events_emitted(tmp_path):
 
 
 def test_message_bus_accepts_progress_type(tmp_path):
-    from rove.tools.message_bus import MessageBus
+    from rove.team.message_bus import MessageBus
 
     bus = MessageBus(tmp_path / "inbox")
     bus.send("sub-abc", "lead", "turn 1/12: read_file(a.txt)", msg_type="progress")

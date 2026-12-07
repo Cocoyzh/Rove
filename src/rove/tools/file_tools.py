@@ -3,7 +3,7 @@ import json
 import os
 import re
 import subprocess
-from ..tool_registry import Tool, ToolOutcome
+from rove.tools.registry import Tool, ToolOutcome
 from rove.paths import WORKSPACE_ROOT, AGENT_TMP_DIR
 from rove.security.command_classifier import CommandClassifier
 

@@ -10,7 +10,7 @@ from typing import Any, Dict, TextIO
 
 from rich.console import Console
 
-from rove.messages import ToolCall
+from rove.agent.messages import ToolCall
 
 EVENT_VERSION = 1
 PREVIEW_HEAD = 1000   # tool_result 预览保留头部字符数

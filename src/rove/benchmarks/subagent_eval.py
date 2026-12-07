@@ -13,8 +13,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from rove.llm import LLMResponse, LLMRequest
-from rove.llm_adapters import AnthropicLLMAdapter, estimate_cost_usd
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.llm.adapters import AnthropicLLMAdapter, estimate_cost_usd
 from rove.paths import WORKSPACE_ROOT
 
 MODES = ("lead", "teammate", "subagent")
@@ -76,10 +76,10 @@ class _PeakTrackingProxy:
 def build_registry(mode: str, llm, workspace: Path):
     """按跑法构建注册表：base 为 lead 常规工具，协作工具按模式注入，
     用于隔离「协作通道本身」对 lead 上下文经济性的影响。"""
-    from rove.permissions import APPROVAL_MANAGER, ApprovalMode, PermissionPolicy
-    from rove.skill_loader import SkillLoader
-    from rove.task_manager import TaskManager
-    from rove.tool_registry import ToolRegistry
+    from rove.security.permissions import APPROVAL_MANAGER, ApprovalMode, PermissionPolicy
+    from rove.tools.skills import SkillLoader
+    from rove.team.task_board import TaskManager
+    from rove.tools.registry import ToolRegistry
     from rove.tools.execute_python import execute_python_tool
     from rove.tools.file_tools import FILE_TOOLS
     from rove.tools.background import check_bg_tool, run_bg_tool
@@ -107,8 +107,8 @@ def build_registry(mode: str, llm, workspace: Path):
         check_bg_tool,
     ]
     if mode == "teammate":
-        from rove.tools.agent_teams import TeammateManager
-        from rove.tools.team_tool import build_team_tools
+        from rove.team.teammates import TeammateManager
+        from rove.team.team_tool import build_team_tools
         team = TeammateManager(workspace / ".team", task_manager, llm)
         tools.extend(build_team_tools(team, task_manager))
     elif mode == "subagent":
@@ -133,7 +133,7 @@ def build_lead_llm() -> AnthropicLLMAdapter:
 
 def run_single(task: EvalTask, mode: str, workspace: Path, llm=None, max_steps: int = 30) -> dict:
     """在给定工作区跑一个 (task × mode) 组合，返回结构化指标。"""
-    from rove.lead_agent import LeadAgent
+    from rove.agent.lead_agent import LeadAgent
 
     workspace.mkdir(parents=True, exist_ok=True)
     llm = _PeakTrackingProxy(llm if llm is not None else build_lead_llm())
