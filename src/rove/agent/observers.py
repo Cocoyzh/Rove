@@ -5,6 +5,7 @@
 """
 import json
 import sys
+import threading
 import time
 from typing import Any, Dict, TextIO
 
@@ -46,7 +47,13 @@ class RunObserver:
         """工具执行完毕；error_kind 见 tool_registry.ToolOutcome。"""
 
     def on_usage(self, input_tokens: int, output_tokens: int) -> None:
-        """本次 run 的 token 用量汇总。"""
+        """主循环的 token 汇总，run 结束时发一次；不含子代理和压缩，记账请用 on_llm_call。"""
+
+    def on_llm_call(self, model: str, latency_ms: int, total: Dict[str, int]) -> None:
+        """一次 LLM 调用成功结束（含子代理、压缩）。total 是该模型到目前为止的累计值，不是这一次的用量。
+
+        可能在后台子代理的线程里被调用。
+        """
 
     def on_checkpoint(self, **info: Any) -> None:
         """写好了一份检查点文件（seq / step / file / sha256 / bytes）。"""
@@ -104,11 +111,14 @@ class JsonlObserver(RunObserver):
 
     def __init__(self, stream: TextIO | None = None):
         self.stream = stream or sys.stdout
+        self._lock = threading.Lock()   # 后台子代理的线程也会发 llm_call，两行不能交错
 
     def emit(self, type_: str, **fields: Any) -> None:
         event = {"v": EVENT_VERSION, "type": type_, "ts": time.time(), **fields}
-        self.stream.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
-        self.stream.flush()
+        line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
+        with self._lock:
+            self.stream.write(line)
+            self.stream.flush()
 
     def on_assistant_message(self, content: str) -> None:
         if content:
@@ -127,6 +137,9 @@ class JsonlObserver(RunObserver):
 
     def on_usage(self, input_tokens: int, output_tokens: int) -> None:
         self.emit("usage", input_tokens=input_tokens, output_tokens=output_tokens)
+
+    def on_llm_call(self, model: str, latency_ms: int, total: Dict[str, int]) -> None:
+        self.emit("llm_call", model=model, latency_ms=latency_ms, total=total)
 
     def on_checkpoint(self, **info: Any) -> None:
         self.emit("checkpoint", **info)

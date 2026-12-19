@@ -22,6 +22,7 @@ from rove.agent.checkpoint import CheckpointWriter, ResumeError, ResumeState, lo
 from rove.agent.lead_agent import LeadAgent, RunResult
 from rove.llm.adapters import AnthropicLLMAdapter
 from rove.agent.observers import JsonlObserver
+from rove.llm.metering import USAGE_METER
 from rove.paths import CHECKPOINT_DIR, SKILL_DIR, TASK_DIR, TEAM_DIR, WORKSPACE_ROOT
 from rove.security.permissions import VALID_APPROVAL_MODES
 from rove.tools.skills import SkillLoader
@@ -137,6 +138,7 @@ def _build_agent(args: argparse.Namespace, observer: JsonlObserver, start_seq: i
         # 既会调 input()，又不继承 --approval-mode。接通之前 fail closed。
         raise ConfigError("headless 暂不支持 ROVE_TEAMMATES=1：teammate 不继承非交互审批与 --approval-mode")
 
+    USAGE_METER.start(observer.on_llm_call)   # 新进程从 0 累计：平台按 attempt 分开记
     ctx_override = os.getenv("LLM_CONTEXT_WINDOW")
     llm = AnthropicLLMAdapter(
         model=os.getenv("LLM_MODEL_ID"),

@@ -3,6 +3,7 @@ from typing import List, Optional, Callable
 import os
 import threading
 import time
+from rove.llm.metering import USAGE_METER
 from rove.llm.types import LLMResponse, LLMRequest, Usage
 from rove.agent.messages import Message, ToolCall
 
@@ -35,6 +36,8 @@ class BaseLLMAdapter(ABC):
 
     def _record_usage(self, response: LLMResponse) -> LLMResponse:
         if response.usage:
+            # 按配置的模型名记，不用 response.model：服务端可能返回带版本号的名字，平台查不到单价
+            USAGE_METER.record(self.model, response.usage, response.latency_ms)
             self.total_input_tokens += response.usage.input_tokens
             self.total_output_tokens += response.usage.output_tokens
             self.call_count += 1
@@ -150,7 +153,9 @@ class AnthropicLLMAdapter(BaseLLMAdapter):
             raw_input = getattr(message.usage, "input_tokens", 0) or 0
             total_input = raw_input + cache_read + cache_creation
             usage = Usage(input_tokens=total_input,
-                          output_tokens=getattr(message.usage, "output_tokens", 0) or 0)
+                          output_tokens=getattr(message.usage, "output_tokens", 0) or 0,
+                          cache_read_tokens=cache_read,
+                          cache_write_tokens=cache_creation)
         return LLMResponse(
             content=text,
             tool_calls=tool_calls,
@@ -244,6 +249,7 @@ ADAPTER_FACTORY = AdapterFactory()
 # ==================== 成本核算 ====================
 
 # 每百万 token 单价（USD）：(input, output)，未知模型按 DEFAULT_PRICING 估算。
+# 只是给人看的粗略估算，不用于记账：价格可能过时，也不区分缓存。记账用平台的 model_prices 表
 MODEL_PRICING = {
     "claude-opus-5": (15.0, 75.0),
     "claude-sonnet-5": (3.0, 15.0),
