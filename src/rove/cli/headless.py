@@ -5,7 +5,8 @@
 - 其余一切输出（rich 打印、警告、工具子进程）都去 stderr
 - 绝不读 stdin 做交互：需要审批的操作直接拒绝
 - 退出码见 EXIT_CODES；没有 run_finished 的退出（SIGKILL、参数错误）由调用方兜底
-- 每个工具结果之后写检查点并发 checkpoint 事件；`--resume <file>` 从检查点接着跑（见 rove.agent.checkpoint）
+- 每个工具结果之后、以及一轮结束时写检查点并发 checkpoint 事件；`--resume <file>` 从检查点接着跑，
+  resume 文件里带 follow_up 时是多轮对话的追问（见 rove.agent.checkpoint）
 """
 import argparse
 import os
@@ -182,7 +183,7 @@ def execute(build_agent, prompt: str, observer: JsonlObserver,
             except ResumeError as e:
                 raise ConfigError(str(e)) from e
             observer.on_resumed(seq=state.seq, step=state.step, messages=len(state.messages),
-                                workspace_reset=state.workspace_reset)
+                                workspace_reset=state.workspace_reset, follow_up=state.follow_up is not None)
         agent = build_agent(state)
         result: RunResult = agent.resume(state) if state is not None else agent.run(prompt)
         reason, detail, final_text = result.reason, result.detail, result.content

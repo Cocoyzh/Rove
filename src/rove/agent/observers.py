@@ -59,7 +59,7 @@ class RunObserver:
         """写好了一份检查点文件（seq / step / file / sha256 / bytes）。"""
 
     def on_resumed(self, **info: Any) -> None:
-        """从检查点恢复（seq / step / 消息条数 / 工作区是否重置）。"""
+        """从检查点恢复（seq / step / 消息条数 / 工作区是否重置 / 是否是多轮对话的追问）。"""
 
 
 class RichObserver(RunObserver):

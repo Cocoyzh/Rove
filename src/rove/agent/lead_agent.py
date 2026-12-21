@@ -12,7 +12,7 @@ from rove.tools.background import bg_manager
 from rove.llm.types import LLMResponse, LLMRequest
 from rove.llm.adapters import BaseLLMAdapter
 from rove.agent.messages import Message
-from rove.agent.checkpoint import ResumeState, repair_pending_tool_calls, resume_notice
+from rove.agent.checkpoint import ResumeState, follow_up_message, repair_pending_tool_calls, resume_notice
 from rove.agent.observers import RunObserver, RichObserver
 
 console = Console()
@@ -96,11 +96,24 @@ class LeadAgent:
         return self._loop(query, start_step=0)
 
     def resume(self, state: ResumeState) -> RunResult:
-        """从检查点接着跑：补齐中断的工具结果，提醒模型检查工作区，步数接着算。"""
+        """从检查点接着跑。两种情况：
+
+        - 崩溃恢复（follow_up 为空）：补齐中断的工具结果，提醒模型检查工作区，步数接着算。
+        - 追问（follow_up 不为空）：上一轮的历史后面追加用户的新消息，开始新的一轮，步数从 0 算。
+          max_steps 是"一轮"的预算：否则聊几轮之后，一个新问题一步都跑不了。
+        """
         self.messages = list(state.messages)
+        last = self.messages[-1]
+        # 上一轮正常结束 = 最后一条是不再调工具的 assistant 回复（一轮结束时写的那份检查点就是这样）
+        previous_finished = last.role == "assistant" and not last.tool_calls
         repaired = repair_pending_tool_calls(self.messages)
         if repaired:
             err_console.print(f"[yellow]⚠ 恢复：{len(repaired)} 个工具调用没有结果，已补合成结果 {repaired}[/yellow]")
+        if state.follow_up is not None:
+            self.messages.append(follow_up_message(state.follow_up, workspace_reset=state.workspace_reset,
+                                                   previous_finished=previous_finished))
+            # step 0 时 query 用于检索记忆：用新问题检索
+            return self._loop(state.follow_up, start_step=0)
         self.messages.append(resume_notice(state.workspace_reset))
         # query 只在 step 0 用于检索记忆；恢复时 start_step > 0，用不到原始 query
         return self._loop("", start_step=state.step + 1)
@@ -153,6 +166,9 @@ class LeadAgent:
                                              tool_calls=response.tool_calls))
 
                 if response.stop_reason != "tool_use":
+                    # 一轮结束也存一份：最后这段回复后面没有工具结果，不存的话下一轮的历史里没有它
+                    if self.checkpoint is not None:
+                        self.checkpoint(step, self.messages)
                     reason = _STOP_REASONS.get(response.stop_reason, "unexpected_stop")
                     detail = "" if reason == "completed" else f"stop_reason={response.stop_reason}"
                     if reason == "unexpected_stop":
