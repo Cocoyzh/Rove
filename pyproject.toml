@@ -22,7 +22,7 @@ dev = [
 ]
 
 [project.scripts]
-rove = "rove.main:main"
+rove = "rove.cli.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

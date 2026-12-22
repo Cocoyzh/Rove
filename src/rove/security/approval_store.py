@@ -108,9 +108,12 @@ class SessionApprovalStore:
         self._rules: list[ApprovalRule] = []
         self._lock = threading.Lock()
 
-    def is_approved(self, tool_name: str, arguments: dict[str, Any]) -> bool:
+    def is_approved(self, tool_name: str, arguments: dict[str, Any], tool_wide: bool = True) -> bool:
+        """tool_wide=False ignores tool-wide rules (protected paths must be approved by themselves)."""
         with self._lock:
             for rule in self._rules:
+                if isinstance(rule, ToolWideRule) and not tool_wide:
+                    continue
                 if rule.matches(tool_name, arguments):
                     return True
         return False

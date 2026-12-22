@@ -11,10 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from rove.task_manager import TaskManager
-from rove.tools.agent_teams import TeammateManager
-from rove.tools.message_bus import MessageBus
-from rove.tools.team_tool import build_team_tools
+from rove.team.task_board import TaskManager
+from rove.team.teammates import TeammateManager
+from rove.team.message_bus import MessageBus
+from rove.team.team_tool import build_team_tools
 from test_subagent import FakeLLM, final_response, tool_use_response
 
 
@@ -77,8 +77,8 @@ def test_graceful_exit_marks_shutdown_not_crashed(tmp_path):
 def test_cancel_protocol_triggers_wrapup_and_summary(tmp_path, monkeypatch):
     tmp_bus = MessageBus(tmp_path / "inbox")
     # cancel 应答经 protocol 模块的全局 BUS 投递，测试中替换为隔离实例
-    monkeypatch.setattr("rove.tools.protocol.BUS", tmp_bus)
-    from rove.tools.protocol import PROTOCOL, _handle_protocol_request
+    monkeypatch.setattr("rove.team.protocol.BUS", tmp_bus)
+    from rove.team.protocol import PROTOCOL, _handle_protocol_request
 
     team, _ = make_team(tmp_path, responses=[
         tool_use_response("t1", "idle", {}),
@@ -111,8 +111,8 @@ def test_cancel_during_work_loop_takes_effect(tmp_path):
     assert wait_until(lambda: llm.calls, timeout=5), "teammate 应开始工作"
 
     # 工作循环间隙投递取消（下一轮 inbox 检查时生效）
-    from rove.tools.protocol import _handle_protocol_request
-    import rove.tools.protocol as protocol_mod
+    from rove.team.protocol import _handle_protocol_request
+    import rove.team.protocol as protocol_mod
     original_bus = protocol_mod.BUS
     protocol_mod.BUS = team._bus
     try:

@@ -2,15 +2,15 @@ import json
 import time
 from pathlib import Path
 import threading
-from ..tool_registry import ToolRegistry, Tool
-from ..tools.file_tools import FILE_TOOLS
-from ..tools.protocol import build_protocol_tools, respond_and_send
-from ..tools.message_bus import BUS, MessageBus, VALID_MSG_TYPES
-from rove.permissions import APPROVAL_MANAGER, PermissionPolicy
+from rove.tools.registry import ToolRegistry, Tool
+from rove.tools.file_tools import FILE_TOOLS
+from rove.team.protocol import build_protocol_tools, respond_and_send
+from rove.team.message_bus import BUS, MessageBus, VALID_MSG_TYPES
+from rove.security.permissions import APPROVAL_MANAGER, PermissionPolicy
 from rove.paths import WORKSPACE_ROOT
-from rove.llm_adapters import BaseLLMAdapter
-from rove.llm import LLMResponse, LLMRequest
-from rove.messages import Message
+from rove.llm.adapters import BaseLLMAdapter
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.agent.messages import Message
 
 # Teammate 循环节奏与预算
 POLL_INTERVAL = 5        # 收件箱轮询周期（秒）
@@ -350,13 +350,13 @@ class TeammateManager:
             *build_protocol_tools(name)
         ]
         if self._task_manager is not None:
-            from ..tools.task_tool import build_scan_tasks_tool, build_claim_task_tool
+            from rove.team.task_tool import build_scan_tasks_tool, build_claim_task_tool
             teammate_tools.extend([
                 build_scan_tasks_tool(self._task_manager),
                 build_claim_task_tool(self._task_manager, name),
             ])
         # 团队公用知识库：Teammates 只拥有长期记忆的只读检索（Issue #4）
-        from ..tools.memory_tools import build_memory_recall_tool
+        from rove.tools.memory_tools import build_memory_recall_tool
         registry.register_many([*FILE_TOOLS, build_memory_recall_tool(), *teammate_tools])
         self._tool_registries[name] = registry
         return registry

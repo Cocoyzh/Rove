@@ -3,8 +3,8 @@ from dataclasses import dataclass, field
 import uuid
 import threading
 from typing import Any
-from rove.tool_registry import Tool
-from rove.tools.message_bus import BUS
+from rove.tools.registry import Tool
+from rove.team.message_bus import BUS
 
 VALID_PROTOCOL_TYPES = ["shutdown", "plan_review", "cancel"]
 PROTOCOL_RULES = {

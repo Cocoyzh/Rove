@@ -1,5 +1,5 @@
-from ..skill_loader import SkillLoader
-from ..tool_registry import Tool
+from rove.tools.skills import SkillLoader
+from rove.tools.registry import Tool
 
 
 def build_skill_tool(skill_loader: SkillLoader) -> Tool:

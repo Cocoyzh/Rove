@@ -1,7 +1,7 @@
 """任务板冒烟测试：系统能启动、核心动作（创建/认领）能走通。"""
 import json
 
-from rove.task_manager import TaskManager
+from rove.team.task_board import TaskManager
 
 
 def test_create_and_claim_task(tmp_path):

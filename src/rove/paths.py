@@ -18,6 +18,8 @@ INBOX_DIR = TEAM_DIR / "inbox"
 ROVE_DIR = WORKSPACE_ROOT / ".rove"
 TOOL_RESULTS_DIR = ROVE_DIR / "tool-results"
 TRANSCRIPT_DIR = ROVE_DIR / "transcripts"
+# 步骤级检查点（headless 模式，平台读取后存库）
+CHECKPOINT_DIR = ROVE_DIR / "checkpoints"
 # Agent 专属受控临时目录：子进程 TMPDIR 指向这里，避免污染宿主机 /tmp
 AGENT_TMP_DIR = ROVE_DIR / "tmp"
 # 长短期记忆根目录（工作记忆黑板 + 长期记忆 JSONL）

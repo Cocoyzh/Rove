@@ -3,8 +3,8 @@
 import time
 from typing import List
 
-from ..tool_registry import Tool
-from rove.memory import MEMORY, MEMORY_CATEGORIES
+from rove.tools.registry import Tool
+from rove.context.memory import MEMORY, MEMORY_CATEGORIES
 
 
 def build_memory_tools() -> List[Tool]:

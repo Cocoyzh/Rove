@@ -8,7 +8,7 @@ import urllib.request
 from abc import ABC, abstractmethod
 from typing import List, Optional
 
-from ..tool_registry import Tool
+from rove.tools.registry import Tool
 
 USER_AGENT = "Mozilla/5.0 (compatible; RoveAgent/0.1; +https://github.com/Cocoyzh/Rove)"
 SEARCH_TIMEOUT = 15

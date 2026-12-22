@@ -2,14 +2,14 @@ import json
 import pytest
 from pathlib import Path
 
-from rove.task_manager import TaskManager
+from rove.team.task_board import TaskManager
 from rove.tools.todo import TodoManager, build_todo_tool
-from rove.messages import Message, ToolCall
-from rove.llm import LLMResponse, LLMRequest
-from rove.llm_adapters import BaseLLMAdapter
-from rove.tool_registry import ToolRegistry
-from rove.permissions import PermissionPolicy, PermissionDecision
-from rove.lead_agent import LeadAgent
+from rove.agent.messages import Message, ToolCall
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.llm.adapters import BaseLLMAdapter
+from rove.tools.registry import ToolRegistry
+from rove.security.permissions import PermissionPolicy, PermissionDecision
+from rove.agent.lead_agent import LeadAgent
 
 
 def test_todo_auto_healing(tmp_path):
@@ -103,7 +103,7 @@ class MockLLM(BaseLLMAdapter):
 
 
 def test_lead_agent_reminder_backoff_end_to_end(tmp_path):
-    from rove.tool_registry import Tool
+    from rove.tools.registry import Tool
     policy = PermissionPolicy(tmp_path)
     registry = ToolRegistry(policy, lambda *a, **k: True)
     tm = TaskManager(task_dir=tmp_path / ".tasks")
@@ -133,7 +133,8 @@ def test_lead_agent_reminder_backoff_end_to_end(tmp_path):
     lead = LeadAgent(llm, registry, max_steps=10)
 
     result = lead.run("Start working")
-    assert result == "All done"
+    assert result.content == "All done"
+    assert result.reason == "completed"
 
     # 检查所有注入的消息中的 reminder
     reminders = [m.content for m in lead.messages if m.role == "user" and "<reminder>" in (m.content or "")]

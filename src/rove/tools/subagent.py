@@ -10,14 +10,14 @@ import uuid
 from pathlib import Path
 
 from rove.paths import TOOL_RESULTS_DIR, WORKSPACE_ROOT
-from rove.permissions import ApprovalMode, PermissionPolicy
-from rove.llm import LLMRequest, LLMResponse
-from rove.llm_adapters import ADAPTER_FACTORY, BaseLLMAdapter, estimate_cost_usd
-from rove.messages import Message
+from rove.security.permissions import ApprovalMode, PermissionPolicy
+from rove.llm.types import LLMRequest, LLMResponse
+from rove.llm.adapters import ADAPTER_FACTORY, BaseLLMAdapter, estimate_cost_usd
+from rove.agent.messages import Message
 from rove.tools.background import BackGroundManager, bg_manager
 from rove.tools.file_tools import FILE_TOOLS
-from rove.tools.message_bus import BUS, MessageBus
-from rove.tool_registry import Tool, ToolRegistry
+from rove.team.message_bus import BUS, MessageBus
+from rove.tools.registry import Tool, ToolRegistry
 
 # 同时运行的子代理数上限
 MAX_CONCURRENT_SUBAGENTS = 1
