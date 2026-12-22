@@ -74,6 +74,62 @@ def extract_command_prefix(command: str) -> str:
     return " ".join(prefix_parts)
 
 
+# One shell token at a time: blanks, harmless redirections, words, operators
+_QUOTED = r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\""""
+_TOKEN = re.compile(rf"""
+    (?P<blank>[ \t]+)
+  | (?P<discard>(?:(?:[012]?(?:>>?|>\||>&)|&>>?)[ \t]*/dev/(?:null|zero)|[012]?>&[ \t]*[12])(?=[ \t;|&]|$))
+  | (?P<word>(?:{_QUOTED}|[^\s\\'"();<>|&])+)
+  | (?P<op>[();<>|&]+)
+""", re.X)
+_GLOB = re.compile(rf"""((?:{_QUOTED}|[^\\'"*?\[])*)[*?\[]""")
+
+# Variables that change which code runs, which config is read or where files are written
+_UNSAFE_ENV = re.compile(r"GIT_|LD_|DYLD_|Malloc|BASH|POSIX|(?:.*(?:PATH|HOME|PAGER)|ENV|TMPDIR)=")
+
+
+def _sed_body(delim: str) -> str:
+    # GNU ends a regex at a delimiter inside [...], BSD does not, so brackets may not contain one
+    return rf"(?:(?!{delim})[^\\\[]|\\.|\[(?!\^?\])\^?(?:\[:[a-z]+:\]|\\[a-z]|(?!{delim})[^\]\[\\])+\])*"
+
+
+# Printing-only sed scripts: no w/W (write), e (execute), r/R (read another file)
+_SED_ADDR = rf"(?:\d+(?:~\d+)?|/{_sed_body('/')}/I?)"
+_SED_RANGE = rf"(?:{_SED_ADDR}(?:,[ ]*(?:{_SED_ADDR}|[+~]\d+))?)?[ ]*!?[ ]*"
+
+
+def _sed_command(d: str) -> str:
+    # d names the group holding the delimiter of s/// and y///
+    return (
+        rf"(?:{_SED_RANGE}\{{[ ;]*)*{_SED_RANGE}(?:[pPdDhHgGxnNlF=]|[qQ]\d*|"
+        rf"[sy](?P<{d}>[/|#,@:!%_]){_sed_body(f'(?P={d})')}(?P={d})(?:(?!(?P={d}))[^\\]|\\.)*(?P={d})[gpiImM0-9]*)"
+    )
+
+
+_SED_SCRIPT = re.compile(rf"[ ]*{_sed_command('d1')}(?:[ ;}}]+{_sed_command('d2')})*[ ;}}]*")
+
+_GIT_LOG_FLAGS = (
+    r"--|-\d+|-[abceghimnpqrstuwzBCDEFGLMPRSUWX].*|--(?:"
+    r"abbrev|abbrev-commit|after|all|all-match|ancestry-path|author|author-date-order|before|binary|boundary|"
+    r"branches|cached|cc|check|cherry|cherry-mark|cherry-pick|color|color-moved|color-words|committer|"
+    r"compact-summary|cumulative|date|date-order|decorate|decorate-refs|diff-algorithm|diff-filter|dirstat|"
+    r"dst-prefix|email|exit-code|extended-regexp|find-copies|find-copies-harder|find-renames|first-parent|"
+    r"fixed-strings|follow|format|full-history|full-index|function-context|graph|grep|group|histogram|"
+    r"ignore-all-space|ignore-blank-lines|ignore-cr-at-eol|ignore-space-at-eol|ignore-space-change|"
+    r"ignore-submodules|include-untracked|inter-hunk-context|invert-grep|left-right|max-count|max-parents|"
+    r"merge-base|merges|min-parents|minimal|name-only|name-status|no-abbrev-commit|no-color|no-decorate|"
+    r"no-ext-diff|no-index|no-merges|no-notes|no-patch|no-prefix|no-relative|no-renames|no-textconv|no-walk|"
+    r"not|notes|numbered|numstat|oneline|only-untracked|parents|patch|patch-with-stat|patience|perl-regexp|"
+    r"pickaxe-all|pickaxe-regex|pretty|quiet|raw|regexp-ignore-case|relative|relative-date|remotes|reverse|"
+    r"shortstat|show-pulls|simplify-by-decoration|since|skip|source|src-prefix|staged|stat|submodule|summary|"
+    r"tags|text|topo-order|unified|until|walk-reflogs|word-diff|word-diff-regex)(?:=.*)?"
+)
+_GIT_REF_FLAGS = (
+    r"contains|no-contains|merged|no-merged|points-at|list|sort|format|column|no-column|color|no-color|"
+    r"ignore-case|omit-empty"
+)
+
+
 class CommandClassifier:
     """Classifies shell commands to identify safe read-only operations.
 
@@ -84,6 +140,8 @@ class CommandClassifier:
     4. Do not contain command substitutions ($(cmd), `cmd`) or suspicious expansions.
     5. Do not access sensitive files (.env, private keys, credentials).
     6. Do not escape the workspace directory.
+    7. Commands that can write files or run programs only accept allowlisted flags;
+       unknown flags are unsafe (GNU tools also accept abbreviations such as --outp=x).
     """
 
     SAFE_READ_COMMANDS = {
@@ -117,21 +175,40 @@ class CommandClassifier:
         "sed",
     }
 
-    GIT_SAFE_SUBCOMMANDS = {
-        "status",
-        "diff",
-        "log",
-        "show",
-        "branch",
-        "tag",
-        "rev-parse",
-        "remote",
-        "describe",
-        "ls-files",
-        "shortlog",
-        "cat-file",
-        "stash",
+    # Read-only flags of whitelisted commands that also have writing or executing ones
+    SAFE_FLAGS = {
+        "sed": r"-[nErsuz]*(?:e.*)?|--(?:quiet|silent|regexp-extended|separate|unbuffered|null-data|posix|sandbox|expression=.*)",
+        "sort": r"-[bcCdfghiMmnRrsuVz]*(?:[ktS].*)?|--(?:check|debug|dictionary-order|field-separator|general-numeric-sort|"
+                r"human-numeric-sort|ignore-case|ignore-leading-blanks|key|merge|month-sort|numeric-sort|parallel|"
+                r"random-sort|reverse|sort|stable|unique|version-sort|zero-terminated)(?:=.*)?",
+        "uniq": r"-[cdDiuz]*(?:[fsw]\d*)?|--(?:count|repeated|all-repeated|unique|ignore-case|zero-terminated|"
+                r"skip-fields=\d+|skip-chars=\d+|check-chars=\d+)",
+        # tree reads flag values from the next argument, so every letter in a cluster counts
+        "tree": r"-[aACcDdFfghIiJLlNnPpQqrSstUuvXx\d]+|--(?:charset|device|dirsfirst|du|filelimit|filesfirst|gitignore|"
+                r"ignore-case|inodes|matchdirs|metafirst|noreport|prune|si|sort|timefmt)(?:=.*)?",
+        "file": r"-[bEhIikLNr0]+|--(?:brief|dereference|extension|keep-going|mime|mime-encoding|mime-type|"
+                r"no-dereference|print0|raw)",
+        "printf": r"-(?!v).*",  # bash: printf -v PATH ... changes later lookups
     }
+
+    GIT_SAFE_FLAGS = {
+        "status": r"--|-[bsvz]*(?:u\w*)?|--(?:short|branch|porcelain|long|verbose|untracked-files|ignored|"
+                  r"ignore-submodules|show-stash|ahead-behind|no-ahead-behind|renames|no-renames|column)(?:=.*)?",
+        "diff": _GIT_LOG_FLAGS,
+        "log": _GIT_LOG_FLAGS,
+        "show": _GIT_LOG_FLAGS,
+        "shortlog": _GIT_LOG_FLAGS,
+        "stash": _GIT_LOG_FLAGS,
+        "branch": rf"-[ailrv]+|--(?:all|remotes|verbose|show-current|abbrev|no-abbrev|{_GIT_REF_FLAGS})(?:=.*)?",
+        "tag": rf"-[il]*(?:n\d*)?|--(?:{_GIT_REF_FLAGS})(?:=.*)?",
+        "remote": r"-v|--(?:verbose|all|push)",
+        "cat-file": r"-[tsep]|--(?:batch|batch-check|batch-all-objects|batch-command|buffer|unordered|follow-symlinks)(?:=.*)?",
+        "rev-parse": r"-.*",
+        "describe": r"-.*",
+        "ls-files": r"-.*",
+    }
+    GIT_GLOBAL_FLAGS = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--version"}
+    GIT_LIST_FLAGS = {"--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}
 
     DANGEROUS_FIND_FLAGS = {
         "-delete",
@@ -201,45 +278,9 @@ class CommandClassifier:
         if "\n" in cmd or "\r" in cmd:
             return False, "Multi-line commands are not auto-approved (newline may hide extra commands)"
 
-        # Tokenize with punctuation support
-        try:
-            lexer = shlex.shlex(cmd, punctuation_chars=True)
-            lexer.whitespace_split = True
-            tokens = list(lexer)
-        except ValueError as e:
-            return False, f"Failed to tokenize command: {e}"
-
-        if not tokens:
-            return False, "No tokens parsed from command"
-
-        # Check for redirection operators (allowing safe discards to /dev/null and stream dups)
-        is_safe_redir, redir_reason = self._check_redirections(tokens)
-        if not is_safe_redir:
-            return False, redir_reason
-
-        # Split into sub-commands by pipeline or chaining operators
-        chain_operators = {"|", "&&", "||", ";", "&"}
-        sub_commands: list[list[str]] = []
-        current_sub_cmd: list[str] = []
-
-        for token in tokens:
-            if token in chain_operators:
-                # 残缺命令（'| cat'、';;'）无法静态判定首段，一律拒绝
-                if not current_sub_cmd:
-                    return False, "Empty sub-command around chain operator"
-                sub_commands.append(current_sub_cmd)
-                current_sub_cmd = []
-            else:
-                current_sub_cmd.append(token)
-
-        if current_sub_cmd:
-            sub_commands.append(current_sub_cmd)
-        elif sub_commands:
-            # 以链式操作符结尾（如 'cat a &&'）同样是残缺命令
-            return False, "Trailing chain operator with no command"
-
-        if not sub_commands:
-            return False, "No executable sub-commands found"
+        sub_commands, reason = self._split_sub_commands(cmd)
+        if reason:
+            return False, reason
 
         # Validate each sub-command
         for sub_cmd in sub_commands:
@@ -249,32 +290,32 @@ class CommandClassifier:
 
         return True, "Safe read-only command"
 
-    def _check_redirections(self, tokens: list[str]) -> tuple[bool, str]:
-        safe_discards = {">/dev/null", "2>/dev/null", "1>/dev/null", "&>/dev/null", "2>&1", "1>&2"}
-        i = 0
-        while i < len(tokens):
-            token = tokens[i]
-            if token in safe_discards or token.endswith(">/dev/null"):
-                i += 1
-                continue
-
-            if token in {">", ">>", ">|", "&>", ">&", "<&", "<<<", "<>"}:
-                if i + 1 < len(tokens):
-                    target = tokens[i + 1]
-                    if target in {"/dev/null", "/dev/zero"} or (token == ">&" and target in {"1", "2"}):
-                        i += 2
-                        continue
-                return False, f"Output redirection operator {token!r} detected"
-
-            if token == "<" or token == "<<":
-                return False, f"Input redirection operator {token!r} detected"
-
-            if any(op in token for op in (">", ">>")):
-                return False, f"Output redirection operator {token!r} detected"
-
-            i += 1
-
-        return True, ""
+    @staticmethod
+    def _split_sub_commands(cmd: str) -> tuple[list[list[str]], str]:
+        """Split into sub-commands of raw (still quoted) words; a non-empty reason means unsafe."""
+        sub_commands: list[list[str]] = [[]]
+        pos = 0
+        while pos < len(cmd):
+            m = _TOKEN.match(cmd, pos)
+            if m is None:
+                return [], f"Failed to tokenize command at {cmd[pos:pos + 20]!r}"
+            pos, token = m.end(), m[0]
+            if m.lastgroup == "word":
+                if token.startswith("#"):
+                    return [], "Shell comment detected"
+                sub_commands[-1].append(token)
+            elif m.lastgroup == "op":
+                if "<" in token or ">" in token:
+                    return [], f"Redirection operator {token!r} detected"
+                if token not in {"|", "&&", "||", ";", "&"}:
+                    return [], f"Shell operator {token!r} is not allowed in read-only commands"
+                # 残缺命令（'| cat'、'cat a &&'）无法静态判定，一律拒绝
+                if not sub_commands[-1]:
+                    return [], "Empty sub-command around chain operator"
+                sub_commands.append([])
+        if not sub_commands[-1]:
+            return [], "Trailing chain operator with no command"
+        return sub_commands, ""
 
     def find_workspace_escape(self, command: str) -> str | None:
         """返回第一个逃出工作区的路径参数，没有则返回 None；无法分词时返回占位串以触发拒绝。"""
@@ -330,115 +371,137 @@ class CommandClassifier:
             i += 1
         return found_redirect
 
-    def _validate_sub_command(self, tokens: list[str]) -> tuple[bool, str]:
-        if not tokens:
-            return False, "Empty sub-command"
-
+    def _validate_sub_command(self, words: list[str]) -> tuple[bool, str]:
         # Skip leading environment variable assignments: VAR=val
         idx = 0
-        while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[idx]):
+        while idx < len(words) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[idx]):
+            if _UNSAFE_ENV.match(words[idx]):
+                return False, f"Environment assignment {words[idx]!r} can change what gets executed"
             idx += 1
 
-        if idx >= len(tokens):
+        if idx >= len(words):
             return False, "Sub-command only contains environment assignments"
 
-        cmd_tokens = tokens[idx:]
-        prog = Path(cmd_tokens[0]).name
+        # From here on compare what the program really receives, with quotes removed
+        prog, *args = [shlex.split(w)[0] for w in words[idx:]]
+        words = words[idx + 1:]
 
-        # Check for tee which writes output to files
-        if prog == "tee":
-            return False, "tee command writes output to files"
-
-        # Check git commands
-        if prog == "git":
-            is_git_safe, git_reason = self._validate_git_command(cmd_tokens)
-            if not is_git_safe:
-                return False, git_reason
-        elif prog not in self.SAFE_READ_COMMANDS:
+        if prog != "git" and prog not in self.SAFE_READ_COMMANDS:
             return False, f"Command {prog!r} is not in safe read-only whitelist"
 
-        # Check dangerous find flags
-        if prog == "find":
-            for t in cmd_tokens[1:]:
-                if t in self.DANGEROUS_FIND_FLAGS:
-                    return False, f"find flag {t!r} can execute commands or modify files"
+        for word in words:
+            bare = re.sub(_QUOTED, "", word)
+            braces = bare[bare.find("{"):bare.rfind("}")] if "{" in bare and "}" in bare else ""
+            if "," in braces or ".." in braces:
+                return False, f"Brace expansion {word!r} detected"
+            # '*' may expand to a file named like a flag
+            glob = _GLOB.match(word)
+            if glob and (prog in self.SAFE_FLAGS or prog in {"git", "find"}):
+                if "".join(shlex.split(glob[1]))[:1] in {"", "-"}:
+                    return False, f"Glob {word!r} may expand to a flag"
 
-        # Check sed commands (in-place modification modifies files)
-        if prog == "sed":
-            for t in cmd_tokens[1:]:
-                if t == "-i" or t.startswith("-i") or t.startswith("--in-place"):
-                    return False, "sed in-place editing flag (-i) modifies files"
+        if prog in self.SAFE_FLAGS:
+            for arg in args:
+                if arg.startswith("-") and arg != "-" and not re.fullmatch(self.SAFE_FLAGS[prog], arg):
+                    return False, f"{prog} flag {arg!r} is not a known read-only flag"
+
+        reason = ""
+        if prog == "git":
+            reason = self._check_git(args)
+        elif prog == "find":
+            bad = next((a for a in args if a in self.DANGEROUS_FIND_FLAGS), None)
+            reason = f"find flag {bad!r} can execute commands or modify files" if bad else ""
+        elif prog == "sed":
+            reason = self._check_sed(args, words)
+        elif prog == "uniq":
+            reason = self._check_uniq(args, words)
+        if reason:
+            return False, reason
 
         # Check all tokens in sub-command for sensitive files and workspace escape
-        for t in cmd_tokens[1:]:
-            clean_t = t.strip("\"'")
-            if not clean_t:
+        for arg in args:
+            if not arg:
                 continue
 
             # Sensitive file check
-            is_sensitive, sensitive_reason = self._check_sensitive_token(clean_t)
+            is_sensitive, sensitive_reason = self._check_sensitive_token(arg)
             if is_sensitive:
                 return False, sensitive_reason
 
             # Workspace boundary check (if argument looks like a path)
-            if not clean_t.startswith("-"):
-                is_within, path_reason = self._check_path_bounds(clean_t)
+            if not arg.startswith("-"):
+                is_within, path_reason = self._check_path_bounds(arg)
                 if not is_within:
                     return False, path_reason
 
         return True, "Sub-command is safe read-only"
 
-    def _validate_git_command(self, tokens: list[str]) -> tuple[bool, str]:
-        # Skip git global options: -C <dir>, -c <config>, --no-pager, --git-dir, --work-tree
-        idx = 1
-        subcmd: str | None = None
+    @staticmethod
+    def _check_sed(args: list[str], words: list[str]) -> str:
+        has_script = next_is_script = False
+        for arg, word in zip(args, words):
+            script = None
+            if next_is_script:
+                script, next_is_script = arg, False
+            elif m := re.fullmatch(r"(?:-[nErsuz]*e|--expression=)(.*)", arg):
+                has_script = True
+                if m[1] or arg.startswith("--"):
+                    script = m[1]
+                else:
+                    next_is_script = True
+            elif not has_script and (arg == "-" or not arg.startswith("-")):
+                # BSD sed stops parsing flags here, so this is the script even if -e follows
+                script, has_script = arg, True
+            if script is not None and (_GLOB.match(word) or not _SED_SCRIPT.fullmatch(script)):
+                return f"sed script {script!r} is not a known print-only script"
+        return ""
 
-        while idx < len(tokens):
-            t = tokens[idx]
-            if t in {"-C", "-c", "--git-dir", "--work-tree"}:
-                idx += 2
-                continue
-            if t.startswith("-"):
-                idx += 1
-                continue
-            subcmd = t
-            break
+    @staticmethod
+    def _check_uniq(args: list[str], words: list[str]) -> str:
+        # uniq's second operand is an output file
+        operands = 0
+        next_is_value = False
+        for arg, word in zip(args, words):
+            if next_is_value:
+                next_is_value = False
+            elif arg.startswith("-") and arg != "-":
+                if operands:
+                    return "uniq flag after the input file may be read as an output file"
+                next_is_value = arg[-1] in "fsw" and not arg.startswith("--")
+            else:
+                operands += 1
+            if operands > 1 or _GLOB.match(word):
+                return "uniq writes to its second file argument"
+        return ""
 
-        if subcmd is None:
-            # bare 'git' or 'git --version'
-            return True, "Safe git command"
+    def _check_git(self, args: list[str]) -> str:
+        # -c, --exec-path, --git-dir and other global flags can make git run arbitrary programs
+        while args and args[0].startswith("-"):
+            if args[0] != "-C" and args[0] not in self.GIT_GLOBAL_FLAGS:
+                return f"git global flag {args[0]!r} is not a known read-only flag"
+            args = args[2 if args[0] == "-C" else 1:]
+        if not args:
+            return ""
 
-        if subcmd not in self.GIT_SAFE_SUBCOMMANDS:
-            return False, f"git subcommand {subcmd!r} is not in safe read-only whitelist"
+        subcmd, *args = args
+        if subcmd not in self.GIT_SAFE_FLAGS:
+            return f"git subcommand {subcmd!r} is not in safe read-only whitelist"
+        for arg in args:
+            if arg.startswith("-") and not re.fullmatch(self.GIT_SAFE_FLAGS[subcmd], arg):
+                return f"git {subcmd} flag {arg!r} is not a known read-only flag"
 
-        sub_args = tokens[idx + 1:]
-
-        # Specific safety checks for subcommands
-        if subcmd == "branch":
-            for arg in sub_args:
-                if arg in {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"}:
-                    return False, f"git branch flag {arg!r} modifies branches"
-                # If non-flag arguments are present, it might be creating a branch unless --list is used
-                if not arg.startswith("-") and "--list" not in sub_args:
-                    return False, f"git branch argument {arg!r} might create a branch"
-
-        elif subcmd == "tag":
-            for arg in sub_args:
-                if arg in {"-d", "--delete", "-a", "-s", "-f", "--force"}:
-                    return False, f"git tag flag {arg!r} creates or deletes tags"
-
-        elif subcmd == "stash":
-            # Only allow 'git stash list' or 'git stash show'
-            if not sub_args or sub_args[0] not in {"list", "show"}:
-                return False, "git stash without 'list' or 'show' modifies working directory"
-
-        elif subcmd == "remote":
-            disallowed_remote = {"add", "rename", "remove", "rm", "set-url", "prune"}
-            for arg in sub_args:
-                if arg in disallowed_remote:
-                    return False, f"git remote operation {arg!r} modifies remote configuration"
-
-        return True, "Safe git subcommand"
+        operands = [a for a in args if not a.startswith("-")]
+        if subcmd in {"branch", "tag"} and operands:
+            # A name creates a ref unless list mode is on. The list flag must come first:
+            # in 'git branch --format --list x' it is only the value of --format
+            first = next(a for a in args if not re.fullmatch(r"-\w+", a)).split("=")[0]
+            if first not in self.GIT_LIST_FLAGS and not (subcmd == "tag" and args[0].startswith("-l")):
+                return f"git {subcmd} argument {operands[0]!r} might create a {subcmd}"
+        elif subcmd == "stash" and (not args or args[0] not in {"list", "show"}):
+            return "git stash without 'list' or 'show' modifies working directory"
+        elif subcmd == "remote" and operands and operands[0] != "get-url":
+            return f"git remote operation {operands[0]!r} may modify configuration or contact the remote"
+        return ""
 
     def _check_sensitive_token(self, token: str) -> tuple[bool, str]:
         t_lower = token.lower()

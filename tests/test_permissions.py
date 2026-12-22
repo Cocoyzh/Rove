@@ -320,6 +320,11 @@ class TestTieredApprovalModes(unittest.TestCase):
         decision, reason = self._decide("bash", {"command": "cat README.md"})
         self.assertEqual(decision, PermissionDecision.ALLOW)
 
+        # 白名单命令带上写文件的参数后仍要审批（子代理靠这一点保证只读）
+        for cmd in ["sed 'w out' a", "sort -o out a", "git diff --output=out", "git tag v1"]:
+            decision, _ = self._decide("bash", {"command": cmd})
+            self.assertEqual(decision, PermissionDecision.ASK, cmd)
+
     def test_full_access_mode_auto_allows_but_hard_deny_stays(self):
         self.policy.set_approval_mode(ApprovalMode.FULL_ACCESS)
 
@@ -476,6 +481,200 @@ class TestClassifierEdgeCases(unittest.TestCase):
 
     def test_cd_chain_readonly(self):
         self._safe("cd src && ls && cat main.py")
+
+    def _all_unsafe(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self._unsafe(cmd)
+
+    def _all_safe(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self._safe(cmd)
+
+    def test_sed_scripts_that_write_or_execute(self):
+        self._all_unsafe([
+            "sed 'w out.txt' in.txt",
+            "sed 's/a/b/w out' a",
+            "sed 's/a/b/gw out' a",
+            "sed '1e touch x' a",
+            "sed 's/a/touch x/e' a",
+            "sed -n '1w /tmp/x' a",
+            "sed -n '1,5p;w out' a",
+            "sed '1{p;w out' -e '}' a",
+            "sed -ne p -e 'w out' a",
+            "sed --expression='w out' a",
+            "sed 'w out' -e p",              # BSD sed 遇到首个操作数就停止解析选项，脚本是 'w out'
+            "sed 's/[/]/p;s|/w out|b|' a",   # GNU 和 BSD 对 [/] 的断句不同
+            "sed -f script.sed a",
+            "sed -ni 's/a/b/' a",
+            "sed -Ei 's/a/b/' a",
+            "sed -I '' 's/a/b/' a",
+            "sed --in-pl 's/a/b/' a",
+            "sed '1r other.txt' a",
+        ])
+        self._all_safe([
+            "sed -n '1,50p' f",
+            "sed -n 1,50p f",
+            "sed 's/a/b/g' f",
+            "sed -n '10,20p;30q' f",
+            "sed -E 's/[0-9]+/N/g; s|/usr|/opt|' f",
+            "sed -e 's/a/b/' -e '2,4{s/^#//;p;}' f",
+            "sed 's/^[[:space:]]*//' f",
+            r"sed 's/[ \t]*//' f",
+            "sed '1!G;h' f",
+            "cat f | sed -n '5,10p'",
+        ])
+
+    def test_output_file_arguments(self):
+        self._all_unsafe([
+            "sort -o out a",
+            "sort -oout a",
+            "sort -ro out a",
+            "sort a -o out",
+            "sort --output=out a",
+            "sort --outp=out a",
+            "sort --compress-program=./x.sh a",
+            "sort -T . a",
+            "uniq a out",
+            "uniq -c a out",
+            "uniq -f 1 a out",
+            "uniq - out",
+            "uniq a*",
+            "tree -o out",
+            "tree -ao out",
+            "tree -Io pat out",              # tree 的 -I 从下一个参数取值，字母 o 仍然生效
+            "tree -R -L 1 -H .",
+            "file -C -m magic",
+            "file --compile -m magic",
+        ])
+        self._all_safe([
+            "sort a",
+            "sort -t, -k2,2nr a b",
+            "sort -t : -k 2 a",
+            "sort -rn --key=2 a",
+            "uniq a",
+            "uniq -c",
+            "uniq -f 1 a",
+            "uniq a 2>/dev/null",
+            "tree -L 2 -I node_modules --dirsfirst src",
+            "file -b --mime-type a",
+        ])
+
+    def test_git_options_that_write_or_execute(self):
+        self._all_unsafe([
+            "git diff --output=out",
+            "git diff --output out",
+            "git diff --outpu=out",
+            "git log -p --output=out",
+            "git show --output=out",
+            "git shortlog --output=out HEAD",
+            "git stash list --output=out",
+            "git stash show -p --output=out",
+            "git diff --ext-diff",
+            "git log -p --textconv",
+            "git cat-file --textconv HEAD:a",
+            "git cat-file --filters HEAD:a",
+            "git -c diff.external=./x.sh diff",
+            "git -c core.fsmonitor=./x.sh status",
+            "git --config-env=diff.external=X diff",
+            "git --exec-path=. status",
+            "git --git-dir=evil diff",
+            "git -p log",
+            "GIT_EXTERNAL_DIFF=./x.sh git diff",
+            "GIT_PAGER=./x.sh git log",
+        ])
+        self._all_safe([
+            "git log --oneline | head",
+            "git log -5 --author=me --since=1.week --stat -- src",
+            "git log -p -S foo --format='%h %s'",
+            "git diff --cached --name-only HEAD~2 HEAD",
+            "git diff -U10 main...HEAD -- src/a.py",
+            "git show --stat HEAD",
+            "git show stash@{0}",
+            "git -C src log -n 3",
+            "git --no-pager log -1",
+            "git shortlog -sne HEAD",
+            "git status -sb",
+            "git status --porcelain=v2",
+            "git stash show -p stash@{0}",
+            "git cat-file -p HEAD",
+            "git --version",
+        ])
+
+    def test_git_ref_and_remote_changes(self):
+        self._all_unsafe([
+            "git branch newb",
+            "git branch newb --list",
+            "git branch --format --list newb",  # --format 吞掉 --list，实际新建分支
+            "git branch --list --no-list newb",
+            "git branch -a newb",
+            "git branch --edit-description",
+            "git branch --unset-upstream",
+            "git branch -u origin/main",
+            "git branch -f --list a",
+            "git tag v1",
+            "git tag -am msg v1",
+            "git tag -m msg v1",
+            "git tag --format -l v1",
+            "git remote update",
+            "git remote set-head origin main",
+            "git remote set-branches origin x",
+            "git remote show origin",
+        ])
+        self._all_safe([
+            "git branch",
+            "git branch -vv",
+            "git branch 2>/dev/null",
+            "git branch --show-current",
+            "git branch --list 'feat/*'",
+            "git branch -a --list 'feat/*'",
+            "git branch --contains HEAD",
+            "git tag",
+            "git tag -l 'v1.*'",
+            "git tag --points-at HEAD",
+            "git tag --list --sort=-creatordate",
+            "git remote get-url origin",
+        ])
+
+    def test_shell_syntax_cannot_hide_arguments(self):
+        # 引号、转义、花括号、通配符都会在 shell 里变成真正的参数
+        self._all_unsafe([
+            'find . "-delete"',
+            "find . -name a -del''ete",
+            r"find . -name a \-delete",
+            "sed '-i' 's/a/b/' a",
+            "sort {-o,out} a",
+            "sort *",
+            r"cat \/etc/hosts",
+            "echo a#; touch x",
+            "ls|&touch x",
+            "ls;(touch x)",
+            "cat <(touch x)",
+            r'echo \" ; touch x \"',
+            "printf -v PATH . ; ls",
+            "cat a\u00a0b",
+        ])
+        self._all_safe([
+            "grep -n 'a;b|c' f",
+            "grep '#include' f",
+            r"grep a\;b f",
+            "echo 'a > b'",
+            "cat src/*.py | wc -l",
+            "sort src/*.txt",
+            "find . -name '*.py' -not -path './.venv/*'",
+        ])
+
+    def test_program_must_come_from_path(self):
+        # 只比较文件名会把工作区里的同名脚本当成系统命令
+        self._all_unsafe([
+            "./ls",
+            "src/cat a",
+            "PATH=. ls",
+            "LD_PRELOAD=./x.so cat a",
+            "DYLD_INSERT_LIBRARIES=./x.dylib cat a",
+        ])
+        self._safe("LC_ALL=C sort a")
 
 
 class TestApprovalStoreEdgeCases(unittest.TestCase):
