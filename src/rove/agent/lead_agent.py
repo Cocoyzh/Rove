@@ -1,11 +1,18 @@
 import json
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Literal, Optional
+from typing import Any, Callable, List, Literal, Optional
 from rich.console import Console
 from rove.tools.registry import ToolRegistry
 from rove.context.system_prompt import SYSTEM_PROMPT, TEAM_PROMPT
-from rove.context.compaction import run_pipeline, reactive_compact, MAX_REACTIVE_RETRIES, compact_history
+from rove.context.compaction import (
+    CompactionEvent,
+    MAX_REACTIVE_RETRIES,
+    compact_history,
+    reactive_compact,
+    run_pipeline,
+)
+from rove.context.inspector import RequestBreakdown, estimate_request_breakdown, short_hash
 from rove.context.memory import MEMORY
 from rove.team.message_bus import BUS
 from rove.tools.background import bg_manager
@@ -45,13 +52,19 @@ def _store_l4_summary(summary: str) -> None:
     MEMORY.long_term.store("episodic", f"summary_{int(time.time())}", summary[:2000])
 
 
+def _build_system_parts(query: str, team: bool = False) -> tuple[str, str]:
+    """返回 (核心系统指令, 记忆块)，便于观测统计时避免重复计数。"""
+    base_prompt = f"{SYSTEM_PROMPT}\n{TEAM_PROMPT}" if team else SYSTEM_PROMPT
+    memory_block = MEMORY.build_system_context(query)
+    return base_prompt, memory_block
+
+
 def _build_system_prompt(query: str, team: bool = False) -> str:
     """System Prompt = 核心指令（+ 团队段）+ 记忆块（工作记忆 + 长期记忆检索）。"""
-    prompt = f"{SYSTEM_PROMPT}\n{TEAM_PROMPT}" if team else SYSTEM_PROMPT
-    memory_block = MEMORY.build_system_context(query)
+    base_prompt, memory_block = _build_system_parts(query, team)
     if memory_block:
-        return f"{prompt}\n\n{memory_block}"
-    return prompt
+        return f"{base_prompt}\n\n{memory_block}"
+    return base_prompt
 
 
 class LeadAgent:
@@ -69,6 +82,12 @@ class LeadAgent:
         self.team = any(t["name"] == "spawn_teammate" for t in self.tools)
         self._conv_start_input = self.llm.total_input_tokens
         self._conv_start_output = self.llm.total_output_tokens
+        self.last_breakdown: Optional[RequestBreakdown] = None
+        self.last_request_meta: Optional[dict[str, Any]] = None
+        self.compaction_events: list[CompactionEvent] = []
+
+    def _record_compaction(self, event: CompactionEvent) -> None:
+        self.compaction_events.append(event)
 
     def reset(self) -> None:
         """清空对话历史，开始新会话。工作记忆快照归档进长期记忆（轻量反思）。"""
@@ -76,6 +95,9 @@ class LeadAgent:
         self.messages = []
         self._conv_start_input = self.llm.total_input_tokens
         self._conv_start_output = self.llm.total_output_tokens
+        self.last_breakdown = None
+        self.last_request_meta = None
+        self.compaction_events = []
 
     @property
     def conv_input_tokens(self) -> int:
@@ -89,7 +111,11 @@ class LeadAgent:
         if not self.messages:
             console.print("[dim]没有可压缩的对话[/dim]")
             return
-        self.messages[:] = compact_history(self.llm, self.messages, on_summary=_store_l4_summary)
+        self.messages[:] = compact_history(
+            self.llm, self.messages,
+            on_summary=_store_l4_summary,
+            on_event=self._record_compaction,
+        )
 
     def run(self, query: str) -> RunResult:
         self.messages.append(Message(role="user", content=query))
@@ -140,23 +166,61 @@ class LeadAgent:
                     self.messages.append(Message(role="user",
                                                  content=f"<background-results>\n{notif_text}\n</background-results>"))
 
-                run_pipeline(self.llm, self.messages, on_summary=_store_l4_summary)
+                run_pipeline(self.llm, self.messages, on_summary=_store_l4_summary,
+                             on_event=self._record_compaction)
 
                 try:
+                    base_prompt, memory_block = _build_system_parts(query if step == 0 else "", self.team)
+                    system_prompt = f"{base_prompt}\n\n{memory_block}" if memory_block else base_prompt
+                    self.last_breakdown = estimate_request_breakdown(
+                        base_prompt,
+                        self.tools,
+                        self.messages,
+                        memory_block=memory_block,
+                        cjk_ratio=getattr(self.llm, "cjk_token_ratio", 1.3),
+                    )
+                    tools_hash = short_hash(json.dumps(self.tools, ensure_ascii=False, sort_keys=True))
+                    meta: dict[str, Any] = {
+                        "step": step,
+                        "system_hash": short_hash(base_prompt),
+                        "memory_hash": short_hash(memory_block) if memory_block else "-",
+                        "tools_hash": tools_hash,
+                        "actual_input_tokens": None,
+                        "actual_output_tokens": None,
+                        "uncached_input_tokens": None,
+                        "cache_read_tokens": None,
+                        "cache_write_tokens": None,
+                        "cache_hit_ratio": None,
+                    }
+                    self.last_request_meta = meta
                     request = LLMRequest(messages=self.messages, tools=self.tools,
                                          max_tokens=8000,
-                                         system_prompt=_build_system_prompt(query if step == 0 else "", self.team))
+                                         system_prompt=system_prompt)
                     response: LLMResponse = self.llm.stream(request, on_text=self.observer.on_text_delta)
                     self.observer.on_assistant_message(response.content)
                     if response.usage:
                         total_input_tokens += response.usage.input_tokens
                         total_output_tokens += response.usage.output_tokens
+                        hit_ratio = (
+                            response.usage.cache_read_tokens / response.usage.input_tokens
+                            if response.usage.input_tokens > 0 else None
+                        )
+                        meta.update({
+                            "actual_input_tokens": response.usage.input_tokens,
+                            "actual_output_tokens": response.usage.output_tokens,
+                            "uncached_input_tokens": response.usage.uncached_input_tokens,
+                            "cache_read_tokens": response.usage.cache_read_tokens,
+                            "cache_write_tokens": response.usage.cache_write_tokens,
+                            "cache_hit_ratio": hit_ratio,
+                        })
                     reactive_retries = 0
                 except Exception as e:
                     if ("prompt_too_long" in str(e).lower() or "too many tokens" in str(e).lower()) \
                             and reactive_retries < MAX_REACTIVE_RETRIES:
                         self.observer.on_compaction()
-                        self.messages[:] = reactive_compact(self.llm, self.messages)
+                        self.messages[:] = reactive_compact(
+                            self.llm, self.messages, on_event=self._record_compaction
+                        )
                         reactive_retries += 1
                         continue  # 重试当前 step
                     raise

@@ -21,7 +21,7 @@ from rich.console import Console
 
 from rove.agent.checkpoint import CheckpointWriter, ResumeError, ResumeState, load_resume
 from rove.agent.lead_agent import LeadAgent, RunResult
-from rove.llm.adapters import AnthropicLLMAdapter
+from rove.llm.adapters import AnthropicLLMAdapter, parse_context_window_env
 from rove.agent.observers import JsonlObserver
 from rove.llm.metering import USAGE_METER
 from rove.paths import CHECKPOINT_DIR, SKILL_DIR, TASK_DIR, TEAM_DIR, WORKSPACE_ROOT
@@ -140,13 +140,17 @@ def _build_agent(args: argparse.Namespace, observer: JsonlObserver, start_seq: i
         raise ConfigError("headless 暂不支持 ROVE_TEAMMATES=1：teammate 不继承非交互审批与 --approval-mode")
 
     USAGE_METER.start(observer.on_llm_call)   # 新进程从 0 累计：平台按 attempt 分开记
-    ctx_override = os.getenv("LLM_CONTEXT_WINDOW")
+    try:
+        ctx_override = parse_context_window_env("LLM_CONTEXT_WINDOW")
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
     llm = AnthropicLLMAdapter(
         model=os.getenv("LLM_MODEL_ID"),
         api_key=os.getenv("LLM_API_KEY"),
         base_url=os.getenv("LLM_BASE_URL"),
         timeout=int(os.getenv("LLM_TIMEOUT", "60")),
-        context_window=int(ctx_override) if ctx_override else None,
+        context_window=ctx_override,
+        context_window_source="env:LLM_CONTEXT_WINDOW" if ctx_override is not None else None,
     )
     task_manager = TaskManager(TASK_DIR)
     registry = build_default_registry(

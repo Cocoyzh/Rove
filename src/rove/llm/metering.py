@@ -22,6 +22,41 @@ class ModelTotals:
     cache_write_tokens: int = 0
     output_tokens: int = 0
 
+    @property
+    def total_input_tokens(self) -> int:
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+
+def cache_hit_ratio(totals: ModelTotals) -> Optional[float]:
+    """按 token 加权计算缓存命中率；尚无输入 token 时返回 None（不伪造 0）。"""
+    total_input = totals.total_input_tokens
+    if total_input <= 0:
+        return None
+    return totals.cache_read_tokens / total_input
+
+
+def summarize_usage(snapshot: Dict[str, ModelTotals]) -> Dict[str, Any]:
+    """跨模型汇总四类互不重叠 token 与整体 token 加权缓存命中率。"""
+    agg = ModelTotals()
+    by_model: Dict[str, Dict[str, Any]] = {}
+    for model, totals in snapshot.items():
+        agg.calls += totals.calls
+        agg.input_tokens += totals.input_tokens
+        agg.cache_read_tokens += totals.cache_read_tokens
+        agg.cache_write_tokens += totals.cache_write_tokens
+        agg.output_tokens += totals.output_tokens
+        by_model[model] = {
+            **asdict(totals),
+            "total_input_tokens": totals.total_input_tokens,
+            "cache_hit_ratio": cache_hit_ratio(totals),
+        }
+    return {
+        **asdict(agg),
+        "total_input_tokens": agg.total_input_tokens,
+        "cache_hit_ratio": cache_hit_ratio(agg),
+        "by_model": by_model,
+    }
+
 
 class UsageMeter:
     def __init__(self) -> None:
@@ -34,6 +69,11 @@ class UsageMeter:
         with self._lock:
             self._totals = {}
             self._listener = listener
+
+    def snapshot(self) -> Dict[str, ModelTotals]:
+        """返回当前累计值的线程安全副本，供观测面板/评测读取。"""
+        with self._lock:
+            return {model: ModelTotals(**asdict(t)) for model, t in self._totals.items()}
 
     def record(self, model: str, usage: Usage, latency_ms: int) -> None:
         with self._lock:
