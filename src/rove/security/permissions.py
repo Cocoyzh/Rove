@@ -23,9 +23,12 @@ class PermissionDecision(str, Enum):
 class ApprovalMode(str, Enum):
     """三档权限审批模式（Issue #5）；任何模式下硬拒绝命令和跨工作区写入都是 DENY。"""
     STRICT = "strict"            # 严格审查：只读白名单自动放行，其余一律审批
-    WORKSPACE = "workspace"      # 工作区信任：工作区内写入/重定向自动放行，越界才审批
+    WORKSPACE = "workspace"      # 工作区信任：工作区内普通文件的写入和只读命令的重定向自动放行，其余审批
     FULL_ACCESS = "full_access"  # 完全访问：除安全底线外全自动（仅建议隔离环境使用）
 
+
+# 受保护路径的审批理由；ApprovalManager 据此不接受“整个工具放行”
+PROTECTED_PATH_REASON = "Protected path (git metadata, .env or key file) requires its own approval"
 
 VALID_APPROVAL_MODES = {mode.value: mode for mode in ApprovalMode}
 
@@ -44,11 +47,12 @@ class ApprovalManager:
             return input(prompt)
 
     def request(self, tool_name: str, arguments: dict[str, Any], reason: str) -> bool:
-        if self._store.is_approved(tool_name, arguments):
+        tool_wide = reason != PROTECTED_PATH_REASON
+        if self._store.is_approved(tool_name, arguments, tool_wide):
             return True
 
         with self._lock:
-            if self._store.is_approved(tool_name, arguments):
+            if self._store.is_approved(tool_name, arguments, tool_wide):
                 return True
 
             arguments_text = json.dumps(arguments, ensure_ascii=False, default=str)
@@ -59,17 +63,17 @@ class ApprovalManager:
             print(f"Tool: {tool_name}")
             print(f"Arguments: {arguments_text}")
 
-            prompt_str = self._build_prompt(tool_name, arguments)
+            prompt_str = self._build_prompt(tool_name, arguments, tool_wide)
 
             try:
                 choice = input(prompt_str).strip().lower()
             except (EOFError, KeyboardInterrupt):
                 return False
 
-            return self._handle_choice(choice, tool_name, arguments)
+            return self._handle_choice(choice, tool_name, arguments, tool_wide)
 
     @staticmethod
-    def _build_prompt(tool_name: str, arguments: dict[str, Any]) -> str:
+    def _build_prompt(tool_name: str, arguments: dict[str, Any], tool_wide: bool = True) -> str:
         if tool_name in {"bash", "run_background"}:
             cmd = arguments.get("command", "")
             prefix = extract_command_prefix(cmd)
@@ -79,11 +83,12 @@ class ApprovalManager:
         if tool_name in {"write_file", "edit_file"}:
             path = arguments.get("path", "")
             path_display = f"'{path}'" if path else "path"
-            return f"Allow? [y] once / [s] exact / [p] path {path_display} / [t] tool / [N] deny: "
+            tool_option = "[t] tool / " if tool_wide else ""
+            return f"Allow? [y] once / [s] exact / [p] path {path_display} / {tool_option}[N] deny: "
 
         return "Allow? [y] once / [s] exact / [t] tool / [N] deny: "
 
-    def _handle_choice(self, choice: str, tool_name: str, arguments: dict[str, Any]) -> bool:
+    def _handle_choice(self, choice: str, tool_name: str, arguments: dict[str, Any], tool_wide: bool = True) -> bool:
         if choice in {"y", "yes"}:
             return True
 
@@ -107,7 +112,7 @@ class ApprovalManager:
                 self._store.add_exact_rule(tool_name, arguments)
             return True
 
-        if choice in {"t", "tool"} and tool_name not in {"bash", "run_background"}:
+        if choice in {"t", "tool"} and tool_wide and tool_name not in {"bash", "run_background"}:
             self._store.add_tool_rule(tool_name)
             return True
 
@@ -203,9 +208,12 @@ class PermissionPolicy:
                 return PermissionDecision.ALLOW, "Workspace mode: in-workspace redirection auto-approved"
             return PermissionDecision.ASK, f"Bash command requires approval: {reason}"
 
-        if self.approval_mode is ApprovalMode.WORKSPACE and tool_name in {"write_file", "edit_file"}:
+        if tool_name in {"write_file", "edit_file"}:
             # 跨工作区写入已在 _check_workspace_path 无条件 DENY，走到这里的必然在工作区内
-            return PermissionDecision.ALLOW, "Workspace mode: in-workspace file write auto-approved"
+            if self._classifier.is_protected_path(arguments["path"]):
+                return PermissionDecision.ASK, PROTECTED_PATH_REASON
+            if self.approval_mode is ApprovalMode.WORKSPACE:
+                return PermissionDecision.ALLOW, "Workspace mode: in-workspace file write auto-approved"
 
         if tool_name in self._ASK_TOOLS:
             return PermissionDecision.ASK, "This operation requires user approval"

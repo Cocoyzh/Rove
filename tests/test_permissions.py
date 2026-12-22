@@ -486,6 +486,111 @@ class TestWorkspaceRedirection(unittest.TestCase):
         self._all(PermissionDecision.ASK, ["echo x > out.txt", "ls &> all.txt", "ls 2>> err.txt"])
 
 
+class TestProtectedPaths(unittest.TestCase):
+    """write_file / edit_file 改 git 元数据、.env、密钥文件必须审批：git 会执行 config 里的程序"""
+
+    PROTECTED = [
+        ".git/config",
+        ".git/hooks/pre-commit",
+        ".GIT/config",
+        "./.git/config",
+        "sub/../.git/config",
+        "sub/.git/config",
+        "worktree/.git",            # worktree / submodule 里 .git 是文件
+        ".env",
+        ".env.local",
+        "sub/server.key",
+        "id_rsa",
+        "link_git/config",
+        "link_env",
+        "link_worktree_git",
+        # 含 HEAD 的目录会被 git 当成裸仓库，路径里不需要出现 .git
+        "evil/HEAD",
+        "HEAD",
+        "bare/config",
+        "bare/hooks/post-checkout",
+        "link_bare/config",
+    ]
+    ORDINARY = [
+        "src/a.py",
+        "new/dir/b.txt",
+        "README.md",
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        "sub/config",
+        "src/head/index.ts",
+        "link_ok/c.txt",
+    ]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name).resolve() / "ws"
+        for d in (".git/hooks", "sub", "worktree", "bare/objects", "bare/refs", "src/head"):
+            (self.workspace / d).mkdir(parents=True)
+        (self.workspace / "worktree" / ".git").write_text("gitdir: ../.git\n")
+        (self.workspace / "bare" / "HEAD").write_text("ref: refs/heads/main\n")
+        for link, target in {"link_git": ".git", "link_env": ".env", "link_worktree_git": "worktree/.git",
+                             "link_bare": "bare", "link_ok": "sub"}.items():
+            (self.workspace / link).symlink_to(target)
+        self.policy = PermissionPolicy(self.workspace, ApprovalMode.WORKSPACE)
+
+    def _all(self, expected, paths):
+        for tool in ("write_file", "edit_file"):
+            for path in paths:
+                with self.subTest(tool=tool, path=path):
+                    decision, reason = self.policy.decide(tool, {"path": path})
+                    self.assertEqual(decision, expected, reason)
+
+    def test_workspace_mode_asks_for_protected_paths(self):
+        self._all(PermissionDecision.ASK, self.PROTECTED + [str(self.workspace / ".git/config")])
+        self._all(PermissionDecision.ALLOW, self.ORDINARY + [str(self.workspace / "src/a.py")])
+        self._all(PermissionDecision.DENY, ["../x", "/tmp/x", "../.git/config"])
+
+    def test_other_modes_unchanged(self):
+        self.policy.set_approval_mode(ApprovalMode.STRICT)
+        self._all(PermissionDecision.ASK, self.PROTECTED + self.ORDINARY)
+        self._all(PermissionDecision.DENY, ["../x"])
+        self.policy.set_approval_mode(ApprovalMode.FULL_ACCESS)
+        self._all(PermissionDecision.ALLOW, self.PROTECTED + self.ORDINARY)
+        self._all(PermissionDecision.DENY, ["../x"])
+
+    def test_redirection_shares_the_same_rule(self):
+        for path in self.PROTECTED:
+            with self.subTest(path=path):
+                decision, _ = self.policy.decide("bash", {"command": f"echo x > {path}"})
+                self.assertEqual(decision, PermissionDecision.ASK)
+
+    def _request(self, manager, tool, path, choice):
+        """走一遍 decide → 审批，返回 (是否放行, 是否弹出提示)。"""
+        args = {"path": path, "content": "x"}
+        decision, reason = self.policy.decide(tool, args)
+        self.assertEqual(decision, PermissionDecision.ASK)
+        with patch("builtins.input", return_value=choice) as prompt:
+            return manager.request(tool, args, reason), prompt.called
+
+    def test_ordinary_approvals_do_not_cover_protected_paths(self):
+        self.policy.set_approval_mode(ApprovalMode.STRICT)
+        manager = ApprovalManager(SessionApprovalStore())
+        self.assertEqual(self._request(manager, "write_file", "src/a.py", "t"), (True, True))
+        self.assertEqual(self._request(manager, "write_file", "README.md", "n"), (True, False))
+        for mode in (ApprovalMode.STRICT, ApprovalMode.WORKSPACE):
+            self.policy.set_approval_mode(mode)
+            for path in self.PROTECTED:
+                with self.subTest(mode=mode, path=path):
+                    self.assertEqual(self._request(manager, "write_file", path, "n"), (False, True))
+
+    def test_protected_path_can_be_approved_only_by_itself(self):
+        manager = ApprovalManager(SessionApprovalStore())
+        # 受保护路径的提示不提供 [t]，误按也不放行、不留规则
+        self.assertEqual(self._request(manager, "write_file", ".env", "t"), (False, True))
+        self.assertEqual(manager.store.list_rules(), [])
+        self.assertEqual(self._request(manager, "write_file", ".env", "p"), (True, True))
+        self.assertEqual(self._request(manager, "write_file", ".env", "n"), (True, False))
+        self.assertEqual(self._request(manager, "write_file", ".git/config", "n"), (False, True))
+        self.assertEqual(self._request(manager, "edit_file", ".env", "n"), (False, True))
+
+
 class TestApprovalManagerInteraction(unittest.TestCase):
     def setUp(self):
         self.store = SessionApprovalStore()

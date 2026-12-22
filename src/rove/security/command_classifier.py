@@ -371,16 +371,26 @@ class CommandClassifier:
         # 通配符、花括号和 ~ 由 shell 展开，# 开头是注释
         if not target or raw[0] in "~#" or re.search(r"[*?\[{]", re.sub(_QUOTED, "", raw)):
             return False
+        return not self.is_protected_path(target)
+
+    def is_protected_path(self, raw: str) -> bool:
+        """路径逃出工作区，或（跟随符号链接后）是 git 元数据、.env、密钥文件时返回 True。"""
         try:
-            resolved = (self._workspace / target).resolve()  # 跟随符号链接，悬空链接也算
+            path = self._workspace / raw
+            resolved = path.resolve()  # 悬空链接也会解析到目标
         except (OSError, RuntimeError, ValueError):
-            return False
+            return True
         if not resolved.is_relative_to(self._workspace):
-            return False
-        for path in (Path(target), resolved.relative_to(self._workspace)):
-            if ".git" in (part.lower() for part in path.parts) or self._check_sensitive_token(str(path))[0]:
-                return False
-        return True
+            return True
+        for p in (path, resolved):
+            rel = p.relative_to(self._workspace) if p.is_relative_to(self._workspace) else p
+            # git 会执行 config 里的程序，并把任何含 HEAD 文件的目录当成（裸）仓库
+            if ".git" in (part.lower() for part in rel.parts) or rel.name.lower() == "head":
+                return True
+            if self._check_sensitive_token(str(rel))[0]:
+                return True
+        parents = (p for p in resolved.parents if p.is_relative_to(self._workspace))
+        return any((p / "HEAD").is_file() or (p / "HEAD").is_symlink() for p in parents)
 
     def _validate_sub_command(self, words: list[str]) -> tuple[bool, str]:
         # Skip leading environment variable assignments: VAR=val
