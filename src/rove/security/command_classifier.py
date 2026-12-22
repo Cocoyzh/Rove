@@ -74,11 +74,12 @@ def extract_command_prefix(command: str) -> str:
     return " ".join(prefix_parts)
 
 
-# One shell token at a time: blanks, harmless redirections, words, operators
+# One shell token at a time: blanks, harmless redirections, file redirections, words, operators
 _QUOTED = r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\""""
 _TOKEN = re.compile(rf"""
     (?P<blank>[ \t]+)
   | (?P<discard>(?:(?:[012]?(?:>>?|>\||>&)|&>>?)[ \t]*/dev/(?:null|zero)|[012]?>&[ \t]*[12])(?=[ \t;|&]|$))
+  | (?P<redirect>(?:[012]?(?:>>?|>\|)|&>>?)[ \t]*(?P<target>(?:{_QUOTED}|[^\s\\'"();<>|&])+))
   | (?P<word>(?:{_QUOTED}|[^\s\\'"();<>|&])+)
   | (?P<op>[();<>|&]+)
 """, re.X)
@@ -255,67 +256,80 @@ class CommandClassifier:
         Returns:
             (is_safe, reason)
         """
+        is_safe, reason, _, targets = self._analyze(command)
+        if is_safe and targets:
+            return False, f"Output redirection to {targets[0]} writes a file"
+        return is_safe, reason
+
+    def _analyze(self, command: str) -> tuple[bool, str, list[list[str]], list[str]]:
+        """Classify a command apart from its file redirections, which are returned as raw targets."""
         if not isinstance(command, str) or not command.strip():
-            return False, "Empty or non-string command"
+            return False, "Empty or non-string command", [], []
 
         cmd = command.strip()
 
         # Check for command substitution and dynamic expansions
         if "$(" in cmd:
-            return False, "Command substitution ($(...)) detected"
+            return False, "Command substitution ($(...)) detected", [], []
         if "`" in cmd:
-            return False, "Command substitution (backticks) detected"
+            return False, "Command substitution (backticks) detected", [], []
         if "${" in cmd:
-            return False, "Shell parameter expansion (${...}) detected"
+            return False, "Shell parameter expansion (${...}) detected", [], []
 
         # Bare $VAR (e.g. $HOME) also expands at runtime and its value is
         # unknowable statically, so it bypasses every path/sensitive check below
         if "$" in cmd:
-            return False, "Shell variable expansion ($VAR) is not allowed in read-only commands"
+            return False, "Shell variable expansion ($VAR) is not allowed in read-only commands", [], []
 
         # shlex treats raw newlines as whitespace, so everything after a newline
         # would be merged into the first sub-command and bypass chain-splitting
         if "\n" in cmd or "\r" in cmd:
-            return False, "Multi-line commands are not auto-approved (newline may hide extra commands)"
+            return False, "Multi-line commands are not auto-approved (newline may hide extra commands)", [], []
 
-        sub_commands, reason = self._split_sub_commands(cmd)
+        sub_commands, targets, reason = self._split_sub_commands(cmd)
         if reason:
-            return False, reason
+            return False, reason, [], []
 
         # Validate each sub-command
         for sub_cmd in sub_commands:
             is_sub_safe, reason = self._validate_sub_command(sub_cmd)
             if not is_sub_safe:
-                return False, reason
+                return False, reason, [], []
 
-        return True, "Safe read-only command"
+        return True, "Safe read-only command", sub_commands, targets
 
     @staticmethod
-    def _split_sub_commands(cmd: str) -> tuple[list[list[str]], str]:
-        """Split into sub-commands of raw (still quoted) words; a non-empty reason means unsafe."""
+    def _split_sub_commands(cmd: str) -> tuple[list[list[str]], list[str], str]:
+        """Split into sub-commands and redirect targets, both still quoted; a non-empty reason means unsafe."""
         sub_commands: list[list[str]] = [[]]
+        targets: list[str] = []
         pos = 0
         while pos < len(cmd):
             m = _TOKEN.match(cmd, pos)
             if m is None:
-                return [], f"Failed to tokenize command at {cmd[pos:pos + 20]!r}"
+                return [], [], f"Failed to tokenize command at {cmd[pos:pos + 20]!r}"
             pos, token = m.end(), m[0]
             if m.lastgroup == "word":
                 if token.startswith("#"):
-                    return [], "Shell comment detected"
+                    return [], [], "Shell comment detected"
+                # '3>' and '{fd}>' are file descriptors, not arguments
+                if cmd[pos:pos + 1] in {"<", ">"} and re.fullmatch(r"\d+|\{\w+\}", token):
+                    return [], [], f"Redirection of file descriptor {token!r} detected"
                 sub_commands[-1].append(token)
+            elif m.lastgroup == "redirect":
+                targets.append(m["target"])
             elif m.lastgroup == "op":
                 if "<" in token or ">" in token:
-                    return [], f"Redirection operator {token!r} detected"
+                    return [], [], f"Redirection operator {token!r} detected"
                 if token not in {"|", "&&", "||", ";", "&"}:
-                    return [], f"Shell operator {token!r} is not allowed in read-only commands"
+                    return [], [], f"Shell operator {token!r} is not allowed in read-only commands"
                 # 残缺命令（'| cat'、'cat a &&'）无法静态判定，一律拒绝
                 if not sub_commands[-1]:
-                    return [], "Empty sub-command around chain operator"
+                    return [], [], "Empty sub-command around chain operator"
                 sub_commands.append([])
         if not sub_commands[-1]:
-            return [], "Trailing chain operator with no command"
-        return sub_commands, ""
+            return [], [], "Trailing chain operator with no command"
+        return sub_commands, targets, ""
 
     def find_workspace_escape(self, command: str) -> str | None:
         """返回第一个逃出工作区的路径参数，没有则返回 None；无法分词时返回占位串以触发拒绝。"""
@@ -341,35 +355,32 @@ class CommandClassifier:
         return None
 
     def is_workspace_redirection(self, command: str) -> bool:
-        """命令含文件重定向且目标全部在工作区内时返回 True（WORKSPACE 模式用）。"""
-        if not isinstance(command, str):
+        """只读命令把输出重定向到工作区内的普通文件时返回 True（WORKSPACE 模式用）。"""
+        is_safe, _, sub_commands, targets = self._analyze(command)
+        if not is_safe or not targets:
             return False
-        cmd = command.strip()
-        if not cmd:
+        # 重定向目标相对 cd 之后的目录，这里按工作区根目录解析，遇到 cd 就无法判定
+        if any(shlex.split(word)[0] == "cd" for sub_cmd in sub_commands for word in sub_cmd):
             return False
-        # 与 classify() 同源的防注入前置检查：动态内容无法静态判定目标
-        if any(marker in cmd for marker in ("$", "`", "\n", "\r")):
-            return False
+        return all(self._is_writable_target(target) for target in targets)
 
+    def _is_writable_target(self, raw: str) -> bool:
+        target = shlex.split(raw)[0]
+        if target in self.ALLOWED_SYSTEM_PATHS:
+            return True
+        # 通配符、花括号和 ~ 由 shell 展开，# 开头是注释
+        if not target or raw[0] in "~#" or re.search(r"[*?\[{]", re.sub(_QUOTED, "", raw)):
+            return False
         try:
-            lexer = shlex.shlex(cmd, punctuation_chars=True)
-            lexer.whitespace_split = True
-            tokens = list(lexer)
-        except ValueError:
+            resolved = (self._workspace / target).resolve()  # 跟随符号链接，悬空链接也算
+        except (OSError, RuntimeError, ValueError):
             return False
-
-        found_redirect = False
-        i = 0
-        while i < len(tokens):
-            token = tokens[i]
-            if token in {">", ">>", ">|", "&>"} and i + 1 < len(tokens):
-                if not self._check_path_bounds(tokens[i + 1])[0]:
-                    return False
-                found_redirect = True
-                i += 2
-                continue
-            i += 1
-        return found_redirect
+        if not resolved.is_relative_to(self._workspace):
+            return False
+        for path in (Path(target), resolved.relative_to(self._workspace)):
+            if ".git" in (part.lower() for part in path.parts) or self._check_sensitive_token(str(path))[0]:
+                return False
+        return True
 
     def _validate_sub_command(self, words: list[str]) -> tuple[bool, str]:
         # Skip leading environment variable assignments: VAR=val
