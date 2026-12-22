@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from typing import Any, Dict, Callable, List, Optional
-from rove.permissions import PermissionDecision, PermissionPolicy
+from rove.security.permissions import PermissionDecision, PermissionPolicy
 
 @dataclass(frozen=True)
 class ToolOutcome:

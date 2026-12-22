@@ -1,7 +1,7 @@
 import pytest
 
-from rove.permissions import PermissionPolicy
-from rove.tool_registry import Tool, ToolRegistry
+from rove.security.permissions import PermissionPolicy
+from rove.tools.registry import Tool, ToolRegistry
 
 
 def _registry(tmp_path, handler, approve=True):
@@ -44,7 +44,7 @@ def test_execute_keeps_returning_plain_text(tmp_path):
 # ---------- Codex review P2：子进程类工具按退出码判断成败 ----------
 
 def _shell_registry(tmp_path):
-    from rove.permissions import ApprovalMode
+    from rove.security.permissions import ApprovalMode
     from rove.tools.execute_python import execute_python_tool
     from rove.tools.file_tools import FILE_TOOLS
     registry = ToolRegistry(PermissionPolicy(tmp_path, ApprovalMode.FULL_ACCESS), lambda *a, **k: True)

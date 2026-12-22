@@ -12,13 +12,13 @@ import anthropic
 import pytest
 from types import SimpleNamespace
 
-from rove.headless import EXIT_CODES, Terminated, classify_exception, deny_approval, execute
-from rove.lead_agent import LeadAgent
-from rove.llm import LLMResponse
-from rove.messages import ToolCall
-from rove.observers import JsonlObserver
-from rove.permissions import PermissionPolicy
-from rove.tool_registry import Tool, ToolRegistry
+from rove.cli.headless import EXIT_CODES, Terminated, classify_exception, deny_approval, execute
+from rove.agent.lead_agent import LeadAgent
+from rove.llm.types import LLMResponse
+from rove.agent.messages import ToolCall
+from rove.agent.observers import JsonlObserver
+from rove.security.permissions import PermissionPolicy
+from rove.tools.registry import Tool, ToolRegistry
 from test_observers import ScriptedLLM
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -37,9 +37,9 @@ def _response(status: int) -> SimpleNamespace:
 @pytest.fixture
 def isolated_bus(tmp_path, monkeypatch):
     from rove.tools.background import BackGroundManager
-    from rove.tools.message_bus import MessageBus
-    monkeypatch.setattr("rove.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
-    monkeypatch.setattr("rove.lead_agent.bg_manager", BackGroundManager())
+    from rove.team.message_bus import MessageBus
+    monkeypatch.setattr("rove.agent.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
+    monkeypatch.setattr("rove.agent.lead_agent.bg_manager", BackGroundManager())
 
 
 def _events(buf: io.StringIO) -> list[dict]:
@@ -47,7 +47,7 @@ def _events(buf: io.StringIO) -> list[dict]:
 
 
 def _agent_factory(tmp_path, responses, observer):
-    def build():
+    def build(state=None):
         registry = ToolRegistry(PermissionPolicy(tmp_path), deny_approval)
         registry.register(Tool("bash", "run shell", {"type": "object", "properties": {}},
                                handler=lambda **kw: "SHOULD NOT RUN"))
@@ -81,7 +81,7 @@ def test_execute_still_emits_run_finished_when_run_raises(exc, reason):
     buf = io.StringIO()
     obs = JsonlObserver(buf)
 
-    def build():
+    def build(state=None):
         raise exc
     assert execute(build, "go", obs) == EXIT_CODES[reason]
     last = _events(buf)[-1]
@@ -142,7 +142,7 @@ def test_status_codes_map_to_reason(status, reason):
 def _rove_run(*args, env_overrides=None, **popen_kw):
     env = {**os.environ, "PYTHONPATH": str(SRC), "LLM_MODEL_ID": "m", "LLM_API_KEY": "k",
            **(env_overrides or {})}
-    return subprocess.Popen([sys.executable, "-m", "rove.main", "run", *args],
+    return subprocess.Popen([sys.executable, "-m", "rove", "run", *args],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, env=env, **popen_kw)
 
@@ -202,14 +202,14 @@ def test_cli_sigterm_emits_cancelled_and_exits_143(tmp_path):
 
 def test_headless_refuses_teammates(monkeypatch):
     import argparse
-    from rove.headless import _build_agent
+    from rove.cli.headless import _build_agent
     monkeypatch.setenv("LLM_MODEL_ID", "m")
     monkeypatch.setenv("LLM_API_KEY", "k")
     monkeypatch.setenv("ROVE_TEAMMATES", "1")
     buf = io.StringIO()
     obs = JsonlObserver(buf)
     args = argparse.Namespace(approval_mode="strict", max_steps=5)
-    assert execute(lambda: _build_agent(args, obs), "go", obs) == EXIT_CODES["config_error"]
+    assert execute(lambda state: _build_agent(args, obs), "go", obs) == EXIT_CODES["config_error"]
     assert "ROVE_TEAMMATES" in _events(buf)[-1]["detail"]
 
 
@@ -223,7 +223,7 @@ def test_background_processes_are_stopped_before_run_finished(monkeypatch):
     obs = JsonlObserver(buf)
     procs = []
 
-    def build():
+    def build(state=None):
         bg.run("exec sleep 30")
         for _ in range(50):                       # 等后台线程把进程登记上
             if bg._procs:
@@ -236,3 +236,20 @@ def test_background_processes_are_stopped_before_run_finished(monkeypatch):
     last = _events(buf)[-1]
     assert (last["reason"], last["background_terminated"]) == ("cancelled", 1)
     assert procs and procs[0].poll() is not None   # 发 run_finished 时进程已经退出了
+
+
+def test_headless_ignores_dotenv(tmp_path):
+    """headless 的配置只来自调用方给的 env：调用方的 env 白名单不能被进程内的 load_dotenv 绕过。
+
+    用 `python -c` 启动：此时 __main__ 没有 __file__，find_dotenv 从 cwd 往上找，
+    正好模拟"工作区里被放了恶意 .env"。修复前会读到它，走到联网那一步（exit 3）。
+    """
+    (tmp_path / ".env").write_text("LLM_MODEL_ID=m\nLLM_API_KEY=k\nLLM_BASE_URL=http://127.0.0.1:9\nLLM_TIMEOUT=2\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LLM_")}
+    env["PYTHONPATH"] = str(SRC)
+    code = "import sys; sys.argv = ['rove', 'run', '--prompt', 'hi']; from rove.cli.main import main; main()"
+    p = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    events = _assert_pure_jsonl(p.stdout)
+    assert events[-1]["reason"] == "config_error", events[-1]
+    assert p.returncode == 4

@@ -3,13 +3,13 @@ import json
 
 from rich.console import Console
 
-from rove.llm import LLMResponse, LLMRequest, Usage
-from rove.llm_adapters import BaseLLMAdapter
-from rove.messages import ToolCall
-from rove.observers import JsonlObserver, RichObserver, PREVIEW_HEAD, PREVIEW_TAIL
-from rove.permissions import PermissionPolicy
-from rove.tool_registry import Tool, ToolRegistry
-from rove.lead_agent import LeadAgent
+from rove.llm.types import LLMResponse, LLMRequest, Usage
+from rove.llm.adapters import BaseLLMAdapter
+from rove.agent.messages import ToolCall
+from rove.agent.observers import JsonlObserver, RichObserver, PREVIEW_HEAD, PREVIEW_TAIL
+from rove.security.permissions import PermissionPolicy
+from rove.tools.registry import Tool, ToolRegistry
+from rove.agent.lead_agent import LeadAgent
 
 
 class ScriptedLLM(BaseLLMAdapter):
@@ -36,9 +36,9 @@ class ScriptedLLM(BaseLLMAdapter):
 
 def _run_agent(tmp_path, monkeypatch, observer, tool_output="work done"):
     from rove.tools.background import BackGroundManager
-    from rove.tools.message_bus import MessageBus
-    monkeypatch.setattr("rove.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
-    monkeypatch.setattr("rove.lead_agent.bg_manager", BackGroundManager())
+    from rove.team.message_bus import MessageBus
+    monkeypatch.setattr("rove.agent.lead_agent.BUS", MessageBus(tmp_path / "inbox"))
+    monkeypatch.setattr("rove.agent.lead_agent.bg_manager", BackGroundManager())
 
     registry = ToolRegistry(PermissionPolicy(tmp_path), lambda *a, **k: True)
     registry.register(Tool(

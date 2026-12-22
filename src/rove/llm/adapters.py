@@ -3,8 +3,9 @@ from typing import List, Optional, Callable
 import os
 import threading
 import time
-from rove.llm import LLMResponse, LLMRequest, Usage
-from rove.messages import Message, ToolCall
+from rove.llm.metering import USAGE_METER
+from rove.llm.types import LLMResponse, LLMRequest, Usage
+from rove.agent.messages import Message, ToolCall
 
 CONTEXT_WINDOWS = {
     "claude-opus-5": 1_000_000,
@@ -13,13 +14,41 @@ CONTEXT_WINDOWS = {
 }
 DEFAULT_CONTEXT_WINDOW = 1_000_000
 
+
+def parse_context_window_env(var_name: str) -> Optional[int]:
+    """解析正整数上下文窗口环境变量；未设置或为空返回 None，非法值抛 ValueError。"""
+    raw = os.getenv(var_name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError as e:
+        raise ValueError(f"{var_name} 必须是正整数，当前值: {raw!r}") from e
+    if value <= 0:
+        raise ValueError(f"{var_name} 必须是正整数，当前值: {raw!r}")
+    return value
+
+
+def resolve_env_context_window(model_id: str) -> tuple[Optional[int], Optional[str]]:
+    """按模型角色匹配环境变量覆盖，避免主模型的 LLM_CONTEXT_WINDOW 误盖 fast 模型。"""
+    main_model = os.getenv("LLM_MODEL_ID")
+    fast_model = os.getenv("LLM_FAST_MODEL_ID")
+    if fast_model and model_id == fast_model and model_id != main_model:
+        value = parse_context_window_env("LLM_FAST_CONTEXT_WINDOW")
+        return (value, "env:LLM_FAST_CONTEXT_WINDOW") if value is not None else (None, None)
+    if main_model and model_id == main_model:
+        value = parse_context_window_env("LLM_CONTEXT_WINDOW")
+        return (value, "env:LLM_CONTEXT_WINDOW") if value is not None else (None, None)
+    return (None, None)
+
 # 思考模型耗尽输出 Token 时的兜底文本前缀（_build_response），
 # 供下游（如 L4 摘要）识别"拿到的是思维链碎片而非正式产出"
 THINKING_FALLBACK_MARKER = "*(思考中已达Token上限)*"
 
 class BaseLLMAdapter(ABC):
     def __init__(self, model: str, api_key: str, base_url: Optional[str], timeout: Optional[int],
-                 context_window: Optional[int] = None):
+                 context_window: Optional[int] = None,
+                 context_window_source: Optional[str] = None):
         self.model = model
         self.api_key = api_key
         self.base_url = base_url
@@ -31,10 +60,20 @@ class BaseLLMAdapter(ABC):
         self.last_input_tokens = 0
         self.last_output_tokens = 0
         self.cjk_token_ratio = 1.3
-        self.context_window = context_window or CONTEXT_WINDOWS.get(self.model, DEFAULT_CONTEXT_WINDOW)
+        if context_window:
+            self.context_window = context_window
+            self.context_window_source = context_window_source or "override"
+        elif self.model in CONTEXT_WINDOWS:
+            self.context_window = CONTEXT_WINDOWS[self.model]
+            self.context_window_source = "registry"
+        else:
+            self.context_window = DEFAULT_CONTEXT_WINDOW
+            self.context_window_source = "default"
 
     def _record_usage(self, response: LLMResponse) -> LLMResponse:
         if response.usage:
+            # 按配置的模型名记，不用 response.model：服务端可能返回带版本号的名字，平台查不到单价
+            USAGE_METER.record(self.model, response.usage, response.latency_ms)
             self.total_input_tokens += response.usage.input_tokens
             self.total_output_tokens += response.usage.output_tokens
             self.call_count += 1
@@ -150,7 +189,9 @@ class AnthropicLLMAdapter(BaseLLMAdapter):
             raw_input = getattr(message.usage, "input_tokens", 0) or 0
             total_input = raw_input + cache_read + cache_creation
             usage = Usage(input_tokens=total_input,
-                          output_tokens=getattr(message.usage, "output_tokens", 0) or 0)
+                          output_tokens=getattr(message.usage, "output_tokens", 0) or 0,
+                          cache_read_tokens=cache_read,
+                          cache_write_tokens=cache_creation)
         return LLMResponse(
             content=text,
             tool_calls=tool_calls,
@@ -221,11 +262,14 @@ class AdapterFactory:
 
     @staticmethod
     def build(model_id: str) -> "AnthropicLLMAdapter":
+        context_window, context_window_source = resolve_env_context_window(model_id)
         return AnthropicLLMAdapter(
             model=model_id,
             api_key=os.getenv("LLM_API_KEY", ""),
             base_url=os.getenv("LLM_BASE_URL"),
             timeout=int(os.getenv("LLM_TIMEOUT", "60")),
+            context_window=context_window,
+            context_window_source=context_window_source,
         )
 
     @staticmethod
@@ -244,6 +288,7 @@ ADAPTER_FACTORY = AdapterFactory()
 # ==================== 成本核算 ====================
 
 # 每百万 token 单价（USD）：(input, output)，未知模型按 DEFAULT_PRICING 估算。
+# 只是给人看的粗略估算，不用于记账：价格可能过时，也不区分缓存。记账用平台的 model_prices 表
 MODEL_PRICING = {
     "claude-opus-5": (15.0, 75.0),
     "claude-sonnet-5": (3.0, 15.0),

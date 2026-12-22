@@ -1,20 +1,20 @@
 from typing import Any, Callable, Dict
 import os
 
-from rove.tool_registry import ToolRegistry
-from rove.skill_loader import SkillLoader
+from rove.tools.registry import ToolRegistry
+from rove.tools.skills import SkillLoader
 from rove.tools.todo import build_todo_tool, todo_tool
 from rove.tools.execute_python import execute_python_tool
 from rove.tools.background import run_bg_tool, check_bg_tool
 from rove.tools.skill_tool import build_skill_tool
 from rove.tools.memory_tools import build_memory_tools
 from rove.tools.web_search import web_search_tool
-from rove.task_manager import TaskManager
-from rove.tools.team_tool import build_team_tools
-from rove.tools.agent_teams import TeammateManager
+from rove.team.task_board import TaskManager
+from rove.team.team_tool import build_team_tools
+from rove.team.teammates import TeammateManager
 from rove.tools.subagent import SubagentManager, build_subagent_tool
 from rove.tools.file_tools import FILE_TOOLS
-from rove.permissions import APPROVAL_MANAGER, PermissionPolicy
+from rove.security.permissions import APPROVAL_MANAGER, PermissionPolicy
 from rove.paths import WORKSPACE_ROOT
 
 def build_default_registry(

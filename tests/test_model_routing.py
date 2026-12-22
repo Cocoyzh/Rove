@@ -2,7 +2,7 @@
 
 import pytest
 
-from rove.llm_adapters import AdapterFactory, estimate_cost_usd
+from rove.llm.adapters import AdapterFactory, estimate_cost_usd
 from rove.tools.subagent import SubagentManager
 from test_subagent import FakeLLM, final_response
 

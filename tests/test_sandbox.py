@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from rove.permissions import ApprovalMode, PermissionDecision, PermissionPolicy
+from rove.security.permissions import ApprovalMode, PermissionDecision, PermissionPolicy
 from rove.security.command_classifier import CommandClassifier
 from rove.tools.file_tools import _run_bash
 

@@ -1,6 +1,6 @@
 import platform
 
-from rove.skill_loader import SkillLoader
+from rove.tools.skills import SkillLoader
 from rove.paths import SKILL_DIR, WORKSPACE_ROOT, AGENT_TMP_DIR
 
 skill_loader = SkillLoader(SKILL_DIR)

@@ -6,11 +6,13 @@ Context Manager
 
 import json
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Optional
 from rich.console import Console
-from rove.llm_adapters import BaseLLMAdapter, THINKING_FALLBACK_MARKER
-from rove.llm import LLMResponse, LLMRequest
-from rove.messages import Message
+from rove.llm.adapters import BaseLLMAdapter, THINKING_FALLBACK_MARKER
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.agent.messages import Message
 from rove.paths import TOOL_RESULTS_DIR, TRANSCRIPT_DIR
 
 console = Console()
@@ -30,7 +32,6 @@ PERSIST_THRESHOLD = 60_000
 PREVIEW_CHARS = 3_000
 
 # L4: Auto Compact
-CONTEXT_LIMIT = 50_000
 MAX_SUMMARY_TOKENS = 8_000
 
 # Watermarks
@@ -357,8 +358,41 @@ def _summarize_history(llm: BaseLLMAdapter, messages: list[Message]) -> str:
     return summary or "(摘要为空)"
 
 
-def compact_history(llm: BaseLLMAdapter, messages: list[Message], on_summary=None) -> list[Message]:
+@dataclass(frozen=True)
+class CompactionEvent:
+    """一次实际发生的历史压缩记录（仅供本地观测与评测，不改变外部事件协议）。
+
+    前后 token 都是本地估算、只算消息：API 实测值还含 system 和工具定义，不能和压缩后的估算比。
+    """
+    layer: str              # "L3" | "L2" | "L1" | "L4" | "reactive"
+    before_tokens: int
+    after_tokens: int
+    before_messages: int
+    after_messages: int
+    detail: str = ""
+
+
+def _emit_compaction_event(
+    on_event: Optional[Callable[[CompactionEvent], None]],
+    event: CompactionEvent,
+) -> None:
+    if on_event is None:
+        return
+    try:
+        on_event(event)
+    except Exception as e:
+        console.print(f"[yellow]⚠ 压缩观测回调失败: {e}[/yellow]")
+
+
+def _messages_signature(messages: list[Message]) -> list[tuple[str, int, str | None]]:
+    return [(m.role, len(m.content or ""), m.tool_call_id) for m in messages]
+
+
+def compact_history(llm: BaseLLMAdapter, messages: list[Message], on_summary=None,
+                    on_event: Optional[Callable[[CompactionEvent], None]] = None) -> list[Message]:
     """L4: 全量摘要并保留近期尾部消息；on_summary 回调接收摘要。"""
+    before_messages = len(messages)
+    before_tokens = estimate_messages_tokens(messages)
     transcript_path = _write_transcript(messages)
     console.print(f"[bold yellow]⚠ L4 压缩: 对话已存档[/bold yellow] [dim]{transcript_path}[/dim]")
 
@@ -379,11 +413,26 @@ def compact_history(llm: BaseLLMAdapter, messages: list[Message], on_summary=Non
             tail_start -= 1
 
     summary_msg = Message(role="user", content=f"[对话已压缩]\n\n{summary}")
-    return [summary_msg, *messages[tail_start:]]
+    compacted = [summary_msg, *messages[tail_start:]]
+    _emit_compaction_event(
+        on_event,
+        CompactionEvent(
+            layer="L4",
+            before_tokens=before_tokens,
+            after_tokens=estimate_messages_tokens(compacted),
+            before_messages=before_messages,
+            after_messages=len(compacted),
+            detail=f"summary_chars={len(summary)}",
+        ),
+    )
+    return compacted
 
 
-def reactive_compact(llm: BaseLLMAdapter, messages: list[Message], on_summary=None) -> list[Message]:
+def reactive_compact(llm: BaseLLMAdapter, messages: list[Message], on_summary=None,
+                     on_event: Optional[Callable[[CompactionEvent], None]] = None) -> list[Message]:
     """应急压缩：API 返回 prompt_too_long 时的最后手段。"""
+    before_messages = len(messages)
+    before_tokens = estimate_messages_tokens(messages)
     transcript_path = _write_transcript(messages)
     console.print(f"[bold yellow]⚠ 应急压缩: 对话已存档[/bold yellow] [dim]{transcript_path}[/dim]")
 
@@ -401,39 +450,91 @@ def reactive_compact(llm: BaseLLMAdapter, messages: list[Message], on_summary=No
         if tail_start > 0 and _has_tool_use(messages[tail_start - 1]):
             tail_start -= 1
 
-    return [
+    compacted = [
         Message(role="user", content=f"[应急压缩]\n\n{summary}"),
         *messages[tail_start:],
     ]
+    _emit_compaction_event(
+        on_event,
+        CompactionEvent(
+            layer="reactive",
+            before_tokens=before_tokens,
+            after_tokens=estimate_messages_tokens(compacted),
+            before_messages=before_messages,
+            after_messages=len(compacted),
+            detail=f"summary_chars={len(summary)}",
+        ),
+    )
+    return compacted
 
 
 # ---------------- Pipeline -------------------
 MAX_REACTIVE_RETRIES = 1
 
 
-def run_pipeline(llm: BaseLLMAdapter, messages: list[Message], on_summary=None) -> list[Message]:
+def run_pipeline(llm: BaseLLMAdapter, messages: list[Message], on_summary=None,
+                 on_event: Optional[Callable[[CompactionEvent], None]] = None) -> list[Message]:
     """压缩流水线入口：L3 → L2 → L1 → L4。
     在每轮 LLM 调用前调用，原地修改 messages；on_summary 透传给 L4/应急压缩。
     """
     context_window = getattr(llm, "context_window", 1_000_000)
 
+    before_l3_sig = _messages_signature(messages)
+    before_l3_tokens = estimate_messages_tokens(messages)
     messages[:] = tool_result_budget(messages, TOOL_RESULTS_DIR)
+    if _messages_signature(messages) != before_l3_sig:
+        _emit_compaction_event(
+            on_event,
+            CompactionEvent(
+                layer="L3",
+                before_tokens=before_l3_tokens,
+                after_tokens=estimate_messages_tokens(messages),
+                before_messages=len(before_l3_sig),
+                after_messages=len(messages),
+            ),
+        )
 
     current_tokens = estimate_messages_tokens(messages, llm=llm)
 
     l2_limit = int(context_window * L2_WATERMARK_RATIO)
     if current_tokens >= l2_limit:
+        before_l2_sig = _messages_signature(messages)
+        before_l2_tokens = estimate_messages_tokens(messages)
         messages[:] = micro_compact(messages, TOOL_RESULTS_DIR)
         current_tokens = estimate_messages_tokens(messages)
+        if _messages_signature(messages) != before_l2_sig:
+            _emit_compaction_event(
+                on_event,
+                CompactionEvent(
+                    layer="L2",
+                    before_tokens=before_l2_tokens,
+                    after_tokens=current_tokens,
+                    before_messages=len(before_l2_sig),
+                    after_messages=len(messages),
+                ),
+            )
 
     l1_limit = int(context_window * L1_WATERMARK_RATIO)
     if current_tokens >= l1_limit and len(messages) > MAX_MESSAGES:
+        before_l1_sig = _messages_signature(messages)
+        before_l1_tokens = estimate_messages_tokens(messages)
         messages[:] = snip_compact(messages)
         current_tokens = estimate_messages_tokens(messages)
+        if _messages_signature(messages) != before_l1_sig:
+            _emit_compaction_event(
+                on_event,
+                CompactionEvent(
+                    layer="L1",
+                    before_tokens=before_l1_tokens,
+                    after_tokens=current_tokens,
+                    before_messages=len(before_l1_sig),
+                    after_messages=len(messages),
+                ),
+            )
 
     l4_limit = int(context_window * L4_WATERMARK_RATIO)
     if current_tokens > l4_limit:
         console.print("[bold yellow]⚠ 上下文超标，触发 L4 摘要[/bold yellow]")
-        messages[:] = compact_history(llm, messages, on_summary=on_summary)
+        messages[:] = compact_history(llm, messages, on_summary=on_summary, on_event=on_event)
 
     return messages

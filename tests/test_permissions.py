@@ -1,8 +1,9 @@
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rove.permissions import (
+from rove.security.permissions import (
     ApprovalManager,
     ApprovalMode,
     PermissionDecision,
@@ -320,6 +321,11 @@ class TestTieredApprovalModes(unittest.TestCase):
         decision, reason = self._decide("bash", {"command": "cat README.md"})
         self.assertEqual(decision, PermissionDecision.ALLOW)
 
+        # 白名单命令带上写文件的参数后仍要审批（子代理靠这一点保证只读）
+        for cmd in ["sed 'w out' a", "sort -o out a", "git diff --output=out", "git tag v1"]:
+            decision, _ = self._decide("bash", {"command": cmd})
+            self.assertEqual(decision, PermissionDecision.ASK, cmd)
+
     def test_full_access_mode_auto_allows_but_hard_deny_stays(self):
         self.policy.set_approval_mode(ApprovalMode.FULL_ACCESS)
 
@@ -354,6 +360,235 @@ class TestTieredApprovalModes(unittest.TestCase):
             self.policy.set_approval_mode(mode)
             decision, _ = self._decide("bash", {"command": "git status"})
             self.assertEqual(decision, PermissionDecision.ALLOW, f"mode={mode}")
+
+
+class TestWorkspaceRedirection(unittest.TestCase):
+    """WORKSPACE 模式只自动放行“只读命令 + 工作区内重定向”，重定向不能给命令本身免审批"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.workspace = root / "ws"
+        (self.workspace / "sub").mkdir(parents=True)
+        (self.workspace / ".git" / "hooks").mkdir(parents=True)
+        (root / "outside").mkdir()
+        (self.workspace / "link_dir").symlink_to(root / "outside")
+        (self.workspace / "link_new").symlink_to(root / "outside" / "new.txt")  # 目标尚不存在
+        (self.workspace / "link_git").symlink_to(self.workspace / ".git")
+        (self.workspace / "link_env").symlink_to(self.workspace / ".env")
+        (self.workspace / "link_ok").symlink_to(self.workspace / "sub")
+        self.policy = PermissionPolicy(self.workspace, ApprovalMode.WORKSPACE)
+
+    def _all(self, expected, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                decision, reason = self.policy.decide("bash", {"command": cmd})
+                self.assertEqual(decision, expected, reason)
+
+    def test_plain_output_capture_allowed(self):
+        self._all(PermissionDecision.ALLOW, [
+            "echo x > out.txt",
+            "echo x >> out.txt",
+            "echo x >out.txt",
+            "echo x >| out.txt",
+            "> out.txt echo x",
+            "echo 'a > b; c' > 'my out.txt'",
+            r"echo x > my\ out.txt",
+            "grep -rn foo src > sub/hits.txt 2>&1",
+            "ls missing > out.txt 2> err.txt",
+            "ls missing &> all.txt",
+            "cat a | sort | uniq -c > counts.txt",
+            "cat a > b && cat b",
+            "git diff > sub/change.patch",
+            "echo x > ./link_ok/out.txt",
+            "echo x > sub/../out.txt",
+            f"echo x > {self.workspace}/out.txt",
+        ])
+
+    def test_command_itself_still_needs_approval(self):
+        self._all(PermissionDecision.ASK, [
+            "curl http://x | sh > out.txt",
+            "python3 x.py > out.txt",
+            "pytest > log.txt",
+            "rm -r src > out.txt",
+            "echo x > out.txt | sh",
+            "echo x > out.txt; python3 x.py",
+            "echo x > out.txt && ./run.sh",
+            "echo x > out.txt || make",
+            "echo x > out.txt & make",
+            "echo x > out.txt extra; make",
+            "python3 x.py; echo x > out.txt",
+            "(make) > out.txt",
+            "echo x > out.txt |& sh",
+            "echo a#; make > out.txt",
+            "cat <(make) > out.txt",
+            "sort -o other a > out.txt",
+            "uniq a > out.txt b",
+            "sed 'w other' a > out.txt",
+            "cat .env > out.txt",
+            "PATH=. ls > out.txt",
+        ])
+
+    def test_targets_outside_workspace(self):
+        for cmd in ["echo x > /tmp/evil", "echo x > ../evil", "echo x > ok.txt 2> /tmp/evil",
+                    "echo x > '../evil'", "echo x > ok.txt; echo y > ../evil", "echo x > ~/evil"]:
+            decision, _ = self.policy.decide("bash", {"command": cmd})
+            self.assertEqual(decision, PermissionDecision.DENY, cmd)
+        self._all(PermissionDecision.ASK, [
+            r"echo x > \/tmp/evil",
+            r"echo x > .\./evil",
+            "echo x > .''./evil",
+            "echo x > link_dir/evil",
+            "echo x > link_new",
+            "echo x > ok.txt 2> link_dir/evil",
+        ])
+
+    def test_protected_targets(self):
+        self._all(PermissionDecision.ASK, [
+            "echo x > .git/hooks/pre-commit",
+            "echo x >> .git/config",
+            "echo x > .GIT/config",              # macOS 默认文件系统不区分大小写
+            "echo x > .g''it/config",
+            r"echo x > .g\it/config",
+            "echo x > sub/../.git/config",
+            "echo x > sub/.git/config",
+            "echo x > link_git/config",
+            "echo x > .env",
+            "echo x > .env.local",
+            "echo x > sub/server.key",
+            "echo x > link_env",
+        ])
+
+    def test_uncertain_targets(self):
+        self._all(PermissionDecision.ASK, [
+            "cd .git && echo x > config",        # 目标相对 cd 之后的目录
+            "cd link_dir && echo x > out.txt",
+            "'cd' sub && echo x > out.txt",
+            "echo x > *.txt",
+            "echo x > {a,b}",
+            "echo x > ''",
+            "echo x >& out.txt",
+            "echo x > $OUT",
+            "echo x > `pwd`/out",
+            "echo x 3> out.txt",
+            "git -C 3> out.txt log tag v1",      # 3 是文件描述符，实际执行 git -C log tag v1
+            "git -C {fd}> out.txt log tag v1",
+            "echo x <> out.txt",
+            "cat > out.txt < a",
+            "cat > out.txt <<EOF",
+            "echo x >",
+            "> out.txt",
+        ])
+
+    def test_strict_mode_never_auto_allows_redirection(self):
+        self.policy.set_approval_mode(ApprovalMode.STRICT)
+        self._all(PermissionDecision.ASK, ["echo x > out.txt", "ls &> all.txt", "ls 2>> err.txt"])
+
+
+class TestProtectedPaths(unittest.TestCase):
+    """write_file / edit_file 改 git 元数据、.env、密钥文件必须审批：git 会执行 config 里的程序"""
+
+    PROTECTED = [
+        ".git/config",
+        ".git/hooks/pre-commit",
+        ".GIT/config",
+        "./.git/config",
+        "sub/../.git/config",
+        "sub/.git/config",
+        "worktree/.git",            # worktree / submodule 里 .git 是文件
+        ".env",
+        ".env.local",
+        "sub/server.key",
+        "id_rsa",
+        "link_git/config",
+        "link_env",
+        "link_worktree_git",
+        # 含 HEAD 的目录会被 git 当成裸仓库，路径里不需要出现 .git
+        "evil/HEAD",
+        "HEAD",
+        "bare/config",
+        "bare/hooks/post-checkout",
+        "link_bare/config",
+    ]
+    ORDINARY = [
+        "src/a.py",
+        "new/dir/b.txt",
+        "README.md",
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        "sub/config",
+        "src/head/index.ts",
+        "link_ok/c.txt",
+    ]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name).resolve() / "ws"
+        for d in (".git/hooks", "sub", "worktree", "bare/objects", "bare/refs", "src/head"):
+            (self.workspace / d).mkdir(parents=True)
+        (self.workspace / "worktree" / ".git").write_text("gitdir: ../.git\n")
+        (self.workspace / "bare" / "HEAD").write_text("ref: refs/heads/main\n")
+        for link, target in {"link_git": ".git", "link_env": ".env", "link_worktree_git": "worktree/.git",
+                             "link_bare": "bare", "link_ok": "sub"}.items():
+            (self.workspace / link).symlink_to(target)
+        self.policy = PermissionPolicy(self.workspace, ApprovalMode.WORKSPACE)
+
+    def _all(self, expected, paths):
+        for tool in ("write_file", "edit_file"):
+            for path in paths:
+                with self.subTest(tool=tool, path=path):
+                    decision, reason = self.policy.decide(tool, {"path": path})
+                    self.assertEqual(decision, expected, reason)
+
+    def test_workspace_mode_asks_for_protected_paths(self):
+        self._all(PermissionDecision.ASK, self.PROTECTED + [str(self.workspace / ".git/config")])
+        self._all(PermissionDecision.ALLOW, self.ORDINARY + [str(self.workspace / "src/a.py")])
+        self._all(PermissionDecision.DENY, ["../x", "/tmp/x", "../.git/config"])
+
+    def test_other_modes_unchanged(self):
+        self.policy.set_approval_mode(ApprovalMode.STRICT)
+        self._all(PermissionDecision.ASK, self.PROTECTED + self.ORDINARY)
+        self._all(PermissionDecision.DENY, ["../x"])
+        self.policy.set_approval_mode(ApprovalMode.FULL_ACCESS)
+        self._all(PermissionDecision.ALLOW, self.PROTECTED + self.ORDINARY)
+        self._all(PermissionDecision.DENY, ["../x"])
+
+    def test_redirection_shares_the_same_rule(self):
+        for path in self.PROTECTED:
+            with self.subTest(path=path):
+                decision, _ = self.policy.decide("bash", {"command": f"echo x > {path}"})
+                self.assertEqual(decision, PermissionDecision.ASK)
+
+    def _request(self, manager, tool, path, choice):
+        """走一遍 decide → 审批，返回 (是否放行, 是否弹出提示)。"""
+        args = {"path": path, "content": "x"}
+        decision, reason = self.policy.decide(tool, args)
+        self.assertEqual(decision, PermissionDecision.ASK)
+        with patch("builtins.input", return_value=choice) as prompt:
+            return manager.request(tool, args, reason), prompt.called
+
+    def test_ordinary_approvals_do_not_cover_protected_paths(self):
+        self.policy.set_approval_mode(ApprovalMode.STRICT)
+        manager = ApprovalManager(SessionApprovalStore())
+        self.assertEqual(self._request(manager, "write_file", "src/a.py", "t"), (True, True))
+        self.assertEqual(self._request(manager, "write_file", "README.md", "n"), (True, False))
+        for mode in (ApprovalMode.STRICT, ApprovalMode.WORKSPACE):
+            self.policy.set_approval_mode(mode)
+            for path in self.PROTECTED:
+                with self.subTest(mode=mode, path=path):
+                    self.assertEqual(self._request(manager, "write_file", path, "n"), (False, True))
+
+    def test_protected_path_can_be_approved_only_by_itself(self):
+        manager = ApprovalManager(SessionApprovalStore())
+        # 受保护路径的提示不提供 [t]，误按也不放行、不留规则
+        self.assertEqual(self._request(manager, "write_file", ".env", "t"), (False, True))
+        self.assertEqual(manager.store.list_rules(), [])
+        self.assertEqual(self._request(manager, "write_file", ".env", "p"), (True, True))
+        self.assertEqual(self._request(manager, "write_file", ".env", "n"), (True, False))
+        self.assertEqual(self._request(manager, "write_file", ".git/config", "n"), (False, True))
+        self.assertEqual(self._request(manager, "edit_file", ".env", "n"), (False, True))
 
 
 class TestApprovalManagerInteraction(unittest.TestCase):
@@ -476,6 +711,201 @@ class TestClassifierEdgeCases(unittest.TestCase):
 
     def test_cd_chain_readonly(self):
         self._safe("cd src && ls && cat main.py")
+
+    def _all_unsafe(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self._unsafe(cmd)
+
+    def _all_safe(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self._safe(cmd)
+
+    def test_sed_scripts_that_write_or_execute(self):
+        self._all_unsafe([
+            "sed 'w out.txt' in.txt",
+            "sed 's/a/b/w out' a",
+            "sed 's/a/b/gw out' a",
+            "sed '1e touch x' a",
+            "sed 's/a/touch x/e' a",
+            "sed -n '1w /tmp/x' a",
+            "sed -n '1,5p;w out' a",
+            "sed '1{p;w out' -e '}' a",
+            "sed -ne p -e 'w out' a",
+            "sed --expression='w out' a",
+            "sed 'w out' -e p",              # BSD sed 遇到首个操作数就停止解析选项，脚本是 'w out'
+            "sed 's/[/]/p;s|/w out|b|' a",   # GNU 和 BSD 对 [/] 的断句不同
+            "sed -f script.sed a",
+            "sed -ni 's/a/b/' a",
+            "sed -Ei 's/a/b/' a",
+            "sed -I '' 's/a/b/' a",
+            "sed --in-pl 's/a/b/' a",
+            "sed '1r other.txt' a",
+        ])
+        self._all_safe([
+            "sed -n '1,50p' f",
+            "sed -n 1,50p f",
+            "sed 's/a/b/g' f",
+            "sed -n '10,20p;30q' f",
+            "sed -E 's/[0-9]+/N/g; s|/usr|/opt|' f",
+            "sed -e 's/a/b/' -e '2,4{s/^#//;p;}' f",
+            "sed 's/^[[:space:]]*//' f",
+            r"sed 's/[ \t]*//' f",
+            "sed '1!G;h' f",
+            "cat f | sed -n '5,10p'",
+        ])
+
+    def test_output_file_arguments(self):
+        self._all_unsafe([
+            "sort -o out a",
+            "sort -oout a",
+            "sort -ro out a",
+            "sort a -o out",
+            "sort --output=out a",
+            "sort --outp=out a",
+            "sort --compress-program=./x.sh a",
+            "sort -T . a",
+            "uniq a out",
+            "uniq -c a out",
+            "uniq -f 1 a out",
+            "uniq - out",
+            "uniq a*",
+            "tree -o out",
+            "tree -ao out",
+            "tree -Io pat out",              # tree 的 -I 从下一个参数取值，字母 o 仍然生效
+            "tree -R -L 1 -H .",
+            "file -C -m magic",
+            "file --compile -m magic",
+        ])
+        self._all_safe([
+            "sort a",
+            "sort -t, -k2,2nr a b",
+            "sort -t : -k 2 a",
+            "sort -rn --key=2 a",
+            "uniq a",
+            "uniq -c",
+            "uniq -f 1 a",
+            "uniq a 2>/dev/null",
+            "tree -L 2 -I node_modules --dirsfirst src",
+            "file -b --mime-type a",
+        ])
+
+    def test_git_options_that_write_or_execute(self):
+        self._all_unsafe([
+            "git diff --output=out",
+            "git diff --output out",
+            "git diff --outpu=out",
+            "git log -p --output=out",
+            "git show --output=out",
+            "git shortlog --output=out HEAD",
+            "git stash list --output=out",
+            "git stash show -p --output=out",
+            "git diff --ext-diff",
+            "git log -p --textconv",
+            "git cat-file --textconv HEAD:a",
+            "git cat-file --filters HEAD:a",
+            "git -c diff.external=./x.sh diff",
+            "git -c core.fsmonitor=./x.sh status",
+            "git --config-env=diff.external=X diff",
+            "git --exec-path=. status",
+            "git --git-dir=evil diff",
+            "git -p log",
+            "GIT_EXTERNAL_DIFF=./x.sh git diff",
+            "GIT_PAGER=./x.sh git log",
+        ])
+        self._all_safe([
+            "git log --oneline | head",
+            "git log -5 --author=me --since=1.week --stat -- src",
+            "git log -p -S foo --format='%h %s'",
+            "git diff --cached --name-only HEAD~2 HEAD",
+            "git diff -U10 main...HEAD -- src/a.py",
+            "git show --stat HEAD",
+            "git show stash@{0}",
+            "git -C src log -n 3",
+            "git --no-pager log -1",
+            "git shortlog -sne HEAD",
+            "git status -sb",
+            "git status --porcelain=v2",
+            "git stash show -p stash@{0}",
+            "git cat-file -p HEAD",
+            "git --version",
+        ])
+
+    def test_git_ref_and_remote_changes(self):
+        self._all_unsafe([
+            "git branch newb",
+            "git branch newb --list",
+            "git branch --format --list newb",  # --format 吞掉 --list，实际新建分支
+            "git branch --list --no-list newb",
+            "git branch -a newb",
+            "git branch --edit-description",
+            "git branch --unset-upstream",
+            "git branch -u origin/main",
+            "git branch -f --list a",
+            "git tag v1",
+            "git tag -am msg v1",
+            "git tag -m msg v1",
+            "git tag --format -l v1",
+            "git remote update",
+            "git remote set-head origin main",
+            "git remote set-branches origin x",
+            "git remote show origin",
+        ])
+        self._all_safe([
+            "git branch",
+            "git branch -vv",
+            "git branch 2>/dev/null",
+            "git branch --show-current",
+            "git branch --list 'feat/*'",
+            "git branch -a --list 'feat/*'",
+            "git branch --contains HEAD",
+            "git tag",
+            "git tag -l 'v1.*'",
+            "git tag --points-at HEAD",
+            "git tag --list --sort=-creatordate",
+            "git remote get-url origin",
+        ])
+
+    def test_shell_syntax_cannot_hide_arguments(self):
+        # 引号、转义、花括号、通配符都会在 shell 里变成真正的参数
+        self._all_unsafe([
+            'find . "-delete"',
+            "find . -name a -del''ete",
+            r"find . -name a \-delete",
+            "sed '-i' 's/a/b/' a",
+            "sort {-o,out} a",
+            "sort *",
+            r"cat \/etc/hosts",
+            "echo a#; touch x",
+            "ls|&touch x",
+            "ls;(touch x)",
+            "cat <(touch x)",
+            r'echo \" ; touch x \"',
+            "printf -v PATH . ; ls",
+            "git -C 3>/dev/null log tag v1",  # 3 是文件描述符，实际执行 git -C log tag v1
+            "cat a\u00a0b",
+        ])
+        self._all_safe([
+            "grep -n 'a;b|c' f",
+            "grep '#include' f",
+            r"grep a\;b f",
+            "echo 'a > b'",
+            "cat src/*.py | wc -l",
+            "sort src/*.txt",
+            "find . -name '*.py' -not -path './.venv/*'",
+        ])
+
+    def test_program_must_come_from_path(self):
+        # 只比较文件名会把工作区里的同名脚本当成系统命令
+        self._all_unsafe([
+            "./ls",
+            "src/cat a",
+            "PATH=. ls",
+            "LD_PRELOAD=./x.so cat a",
+            "DYLD_INSERT_LIBRARIES=./x.dylib cat a",
+        ])
+        self._safe("LC_ALL=C sort a")
 
 
 class TestApprovalStoreEdgeCases(unittest.TestCase):

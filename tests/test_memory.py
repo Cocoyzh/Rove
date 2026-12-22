@@ -1,7 +1,7 @@
 """长短期记忆系统测试 (Issue #4)，都用 tmp_path 隔离的 MemoryManager。"""
 import json
 
-from rove.memory import (
+from rove.context.memory import (
     MemoryManager,
     WorkingMemory,
     LongTermMemory,
@@ -12,10 +12,10 @@ from rove.memory import (
     MAX_WORKING_SCRATCHPAD,
 )
 from rove.tools.memory_tools import build_memory_tools, build_memory_recall_tool
-from rove.messages import Message, ToolCall
-from rove.llm import LLMResponse, LLMRequest
-from rove.compaction.compaction_layers import compact_history
-from rove.prompt.system_prompt import SYSTEM_PROMPT
+from rove.agent.messages import Message, ToolCall
+from rove.llm.types import LLMResponse, LLMRequest
+from rove.context.compaction import compact_history
+from rove.context.system_prompt import SYSTEM_PROMPT
 
 
 class DummyLLM:
@@ -241,7 +241,7 @@ def test_store_whitespace_rejected(tmp_path):
 
 
 def test_tokenize_edges():
-    from rove.memory import _tokenize
+    from rove.context.memory import _tokenize
     assert _tokenize("") == []
     assert _tokenize("!!! @@@ ##") == []
     assert _tokenize("中文A") == ["a", "中文"]  # 英文词元 + 中文 bigram

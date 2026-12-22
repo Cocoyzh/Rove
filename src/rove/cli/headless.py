@@ -5,27 +5,32 @@
 - 其余一切输出（rich 打印、警告、工具子进程）都去 stderr
 - 绝不读 stdin 做交互：需要审批的操作直接拒绝
 - 退出码见 EXIT_CODES；没有 run_finished 的退出（SIGKILL、参数错误）由调用方兜底
+- 每个工具结果之后、以及一轮结束时写检查点并发 checkpoint 事件；`--resume <file>` 从检查点接着跑，
+  resume 文件里带 follow_up 时是多轮对话的追问（见 rove.agent.checkpoint）
 """
 import argparse
 import os
 import signal
 import sys
 import time
-from typing import Any, Dict, TextIO
+from pathlib import Path
+from typing import Any, Dict, Optional, TextIO
 
 import anthropic
 from rich.console import Console
 
-from rove.lead_agent import LeadAgent, RunResult
-from rove.llm_adapters import AnthropicLLMAdapter
-from rove.observers import JsonlObserver
-from rove.paths import SKILL_DIR, TASK_DIR, TEAM_DIR, WORKSPACE_ROOT
-from rove.permissions import VALID_APPROVAL_MODES
-from rove.skill_loader import SkillLoader
-from rove.task_manager import TaskManager
+from rove.agent.checkpoint import CheckpointWriter, ResumeError, ResumeState, load_resume
+from rove.agent.lead_agent import LeadAgent, RunResult
+from rove.llm.adapters import AnthropicLLMAdapter, parse_context_window_env
+from rove.agent.observers import JsonlObserver
+from rove.llm.metering import USAGE_METER
+from rove.paths import CHECKPOINT_DIR, SKILL_DIR, TASK_DIR, TEAM_DIR, WORKSPACE_ROOT
+from rove.security.permissions import VALID_APPROVAL_MODES
+from rove.tools.skills import SkillLoader
+from rove.team.task_board import TaskManager
 from rove.tools import background
-from rove.tools.agent_teams import TeammateManager
-from rove.tools.tools_setup import build_default_registry
+from rove.team.teammates import TeammateManager
+from rove.tools.defaults import build_default_registry
 
 err_console = Console(stderr=True)
 
@@ -92,8 +97,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--approval-mode", default="workspace", choices=sorted(VALID_APPROVAL_MODES),
                         help="权限模式；需要审批（ASK）的操作在 headless 下一律拒绝")
     parser.add_argument("--max-steps", type=int, default=50)
+    parser.add_argument("--resume", default=None, metavar="FILE",
+                        help="从检查点恢复（平台写的 resume 文件，相对路径按工作区解析）；此时 --prompt 可省略")
     args = parser.parse_args(argv)
 
+    if args.resume is not None:
+        args.prompt = args.prompt or ""          # 原始 prompt 已在检查点的消息历史里
+        return args
     if args.prompt is None or args.prompt == "-":
         if sys.stdin is None or sys.stdin.isatty():
             parser.error("没有 --prompt，且 stdin 是终端：请用 --prompt 或通过管道传入 prompt")
@@ -120,7 +130,7 @@ class ConfigError(Exception):
     """启动前就能发现的配置问题（缺环境变量等），归类为 config_error。"""
 
 
-def _build_agent(args: argparse.Namespace, observer: JsonlObserver) -> LeadAgent:
+def _build_agent(args: argparse.Namespace, observer: JsonlObserver, start_seq: int = 0) -> LeadAgent:
     missing = [k for k in ("LLM_MODEL_ID", "LLM_API_KEY") if not os.getenv(k)]
     if missing:
         raise ConfigError(f"缺少环境变量: {', '.join(missing)}")
@@ -129,13 +139,18 @@ def _build_agent(args: argparse.Namespace, observer: JsonlObserver) -> LeadAgent
         # 既会调 input()，又不继承 --approval-mode。接通之前 fail closed。
         raise ConfigError("headless 暂不支持 ROVE_TEAMMATES=1：teammate 不继承非交互审批与 --approval-mode")
 
-    ctx_override = os.getenv("LLM_CONTEXT_WINDOW")
+    USAGE_METER.start(observer.on_llm_call)   # 新进程从 0 累计：平台按 attempt 分开记
+    try:
+        ctx_override = parse_context_window_env("LLM_CONTEXT_WINDOW")
+    except ValueError as e:
+        raise ConfigError(str(e)) from e
     llm = AnthropicLLMAdapter(
         model=os.getenv("LLM_MODEL_ID"),
         api_key=os.getenv("LLM_API_KEY"),
         base_url=os.getenv("LLM_BASE_URL"),
         timeout=int(os.getenv("LLM_TIMEOUT", "60")),
-        context_window=int(ctx_override) if ctx_override else None,
+        context_window=ctx_override,
+        context_window_source="env:LLM_CONTEXT_WINDOW" if ctx_override is not None else None,
     )
     task_manager = TaskManager(TASK_DIR)
     registry = build_default_registry(
@@ -145,17 +160,36 @@ def _build_agent(args: argparse.Namespace, observer: JsonlObserver) -> LeadAgent
         approval_handler=deny_approval,
     )
     registry.permission_policy.set_approval_mode(VALID_APPROVAL_MODES[args.approval_mode])
-    return LeadAgent(llm, registry, max_steps=args.max_steps, observer=observer)
+    checkpoint = CheckpointWriter(CHECKPOINT_DIR, WORKSPACE_ROOT, observer.on_checkpoint, start_seq=start_seq)
+    return LeadAgent(llm, registry, max_steps=args.max_steps, observer=observer, checkpoint=checkpoint)
 
 
-def execute(build_agent, prompt: str, observer: JsonlObserver, **started_info: Any) -> int:
-    """唯一的收尾点：发 run_started → 跑 → 归类结束原因 → 发 run_finished → 返回退出码。"""
+def _resolve_resume_path(raw: str) -> Path:
+    path = Path(raw)
+    return path if path.is_absolute() else WORKSPACE_ROOT / path
+
+
+def execute(build_agent, prompt: str, observer: JsonlObserver,
+            load_resume_state=None, **started_info: Any) -> int:
+    """唯一的收尾点：发 run_started → 跑 → 归类结束原因 → 发 run_finished → 返回退出码。
+
+    load_resume_state 不为空时是恢复模式：先读检查点，build_agent(resume_state) 拿到接着编号的 agent。
+    读不出来归为 config_error（退出码 4）：同一个文件重试多少次都读不出来，不悄悄从头开始。
+    """
     started = time.monotonic()
     observer.on_run_started(**started_info)
     reason, detail, final_text = "crashed", "", ""
     try:
-        agent = build_agent()
-        result: RunResult = agent.run(prompt)
+        state: Optional[ResumeState] = None
+        if load_resume_state is not None:
+            try:
+                state = load_resume_state()
+            except ResumeError as e:
+                raise ConfigError(str(e)) from e
+            observer.on_resumed(seq=state.seq, step=state.step, messages=len(state.messages),
+                                workspace_reset=state.workspace_reset, follow_up=state.follow_up is not None)
+        agent = build_agent(state)
+        result: RunResult = agent.resume(state) if state is not None else agent.run(prompt)
         reason, detail, final_text = result.reason, result.detail, result.content
     except ConfigError as e:
         reason, detail = "config_error", str(e)
@@ -179,14 +213,16 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _on_sigterm)
     observer = JsonlObserver(_isolate_stdout())
     return execute(
-        lambda: _build_agent(args, observer),
+        lambda state: _build_agent(args, observer, start_seq=state.seq if state else 0),
         args.prompt,
         observer,
+        load_resume_state=(lambda: load_resume(_resolve_resume_path(args.resume))) if args.resume else None,
         model=os.getenv("LLM_MODEL_ID"),
         approval_mode=args.approval_mode,
         max_steps=args.max_steps,
         workspace=str(WORKSPACE_ROOT),
         prompt_chars=len(args.prompt),
+        resume=args.resume,
     )
 
 

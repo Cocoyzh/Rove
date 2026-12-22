@@ -1,11 +1,17 @@
 from dataclasses import dataclass
 from typing import List, Optional
-from rove.messages import Message, ToolCall
+from rove.agent.messages import Message, ToolCall
 
 @dataclass(frozen=True)
 class Usage:
-    input_tokens: int
+    input_tokens: int             # 全部输入，含缓存读写：上下文有多长看它
     output_tokens: int
+    cache_read_tokens: int = 0    # input_tokens 里命中缓存的部分
+    cache_write_tokens: int = 0   # input_tokens 里写入缓存的部分
+
+    @property
+    def uncached_input_tokens(self) -> int:
+        return self.input_tokens - self.cache_read_tokens - self.cache_write_tokens
 
     @property
     def total(self) -> int:

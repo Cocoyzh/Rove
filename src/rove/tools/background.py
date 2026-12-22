@@ -2,7 +2,7 @@ import threading
 import time
 import uuid
 import subprocess
-from ..tool_registry import Tool
+from rove.tools.registry import Tool
 from rove.paths import WORKSPACE_ROOT
 
 

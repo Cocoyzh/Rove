@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from typing import List, Optional, Any
-from ..tool_registry import Tool
+from rove.tools.registry import Tool
 
 
 @dataclass
